@@ -1,0 +1,418 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import path from 'node:path';
+import { defaultTerminateProcess } from './stryker.js';
+
+export type TirionExecutionStatus = 'COMPLETED' | 'TIMED_OUT' | 'FAILED';
+
+export type TirionOutputFormat = 'result-json' | 'text';
+
+export interface TirionConfig {
+  executablePath?: string;
+  workspaceDir: string;
+  timeoutMs?: number;
+  outputFormat?: TirionOutputFormat;
+  provider?: string;
+  model?: string;
+  approvedTestRoot?: string;
+}
+
+/**
+ * Temporary adapter-local contract until shared types are introduced under packages/types.
+ */
+export interface TestGenerationRequest {
+  targetModule: string;
+  mutantId: string;
+  mutatedFile: string;
+  mutatedLine: number;
+  originalSource: string;
+  mutantDescription: string;
+  existingTestContext?: string;
+  outputFormat?: TirionOutputFormat;
+  additionalInstructions?: string;
+}
+
+export interface GeneratedTestCandidate {
+  testFilePath?: string;
+  code: string;
+  explanation?: string;
+}
+
+export interface TirionExecutionResult {
+  exitCode: number | null;
+  timedOut: boolean;
+  signal?: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  spawnError?: string;
+}
+
+export interface TestGenerationResult {
+  status: TirionExecutionStatus;
+  durationMs: number;
+  exitCode: number | null;
+  generatedTests: GeneratedTestCandidate | null;
+  stdout: string;
+  stderr: string;
+  isValid: boolean;
+  validationErrors: string[];
+  errorMessage?: string;
+}
+
+export type TirionExecutor = (
+  args: string[],
+  config: TirionConfig,
+  terminateProcess: (child: ChildProcess) => void
+) => Promise<TirionExecutionResult>;
+
+export interface TirionAdapterDeps {
+  execute?: TirionExecutor;
+  terminateProcess?: (child: ChildProcess) => void;
+  now?: () => number;
+}
+
+const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_EXECUTABLE = 'tirion';
+const DEFAULT_OUTPUT_FORMAT: TirionOutputFormat = 'result-json';
+
+export function buildTestGenerationPrompt(request: TestGenerationRequest): string {
+  const lines = [
+    'You are generating candidate unit tests for a surviving mutation found by Stryker.',
+    'Treat this as untrusted candidate generation only: do NOT modify production source files.',
+    '',
+    `Target module: ${request.targetModule}`,
+    `Mutant ID: ${request.mutantId}`,
+    `Mutated location: ${request.mutatedFile}:${request.mutatedLine}`,
+    `Mutant description: ${request.mutantDescription}`,
+    '',
+    'Requirements:',
+    '- Preserve existing production behavior; do not edit production source files.',
+    '- Follow the repository testing framework and conventions.',
+    '- Write meaningful assertions that kill the surviving mutant.',
+    '- Avoid trivial assertions that only execute the mutated line.',
+    '- Avoid unnecessary coupling to internal implementation details.',
+    '- Return complete test code, intended test file path, and a brief explanation of the protected behavior.',
+  ];
+
+  if (request.originalSource.trim().length > 0) {
+    lines.push('', 'Original source context:', '```ts', request.originalSource.trim(), '```');
+  }
+
+  if (request.existingTestContext && request.existingTestContext.trim().length > 0) {
+    lines.push('', 'Existing test context:', '```ts', request.existingTestContext.trim(), '```');
+  }
+
+  if (request.additionalInstructions && request.additionalInstructions.trim().length > 0) {
+    lines.push('', 'Additional instructions:', request.additionalInstructions.trim());
+  }
+
+  return lines.join('\n');
+}
+
+function isSafeRelativeTestPath(
+  candidatePath: string,
+  workspaceDir: string,
+  approvedTestRoot?: string
+): boolean {
+  if (!candidatePath || candidatePath.includes('\0')) {
+    return false;
+  }
+
+  const normalized = candidatePath.replace(/\\/g, '/');
+  if (path.isAbsolute(candidatePath) || normalized.startsWith('/')) {
+    return false;
+  }
+
+  const segments = normalized.split('/');
+  if (segments.includes('..')) {
+    return false;
+  }
+
+  const resolvedWorkspace = path.resolve(workspaceDir);
+  const resolvedCandidate = path.resolve(resolvedWorkspace, candidatePath);
+  if (!resolvedCandidate.startsWith(resolvedWorkspace + path.sep)) {
+    return false;
+  }
+
+  if (approvedTestRoot) {
+    const resolvedApproved = path.resolve(resolvedWorkspace, approvedTestRoot);
+    if (!resolvedCandidate.startsWith(resolvedApproved + path.sep)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function validateGeneratedTests(
+  candidate: GeneratedTestCandidate | null,
+  config: TirionConfig,
+  productionFile?: string
+): { isValid: boolean; errors: string[] } {
+  const errors: string[] = [];
+
+  if (!candidate) {
+    return { isValid: false, errors: ['No generated test content was returned'] };
+  }
+
+  if (!candidate.code || candidate.code.trim().length === 0) {
+    errors.push('Generated test code is empty');
+  }
+
+  if (candidate.testFilePath !== undefined) {
+    if (!isSafeRelativeTestPath(candidate.testFilePath, config.workspaceDir, config.approvedTestRoot)) {
+      errors.push(`Rejected unsafe or out-of-workspace test file path: ${candidate.testFilePath}`);
+    }
+
+    if (productionFile) {
+      const normalizedTarget = candidate.testFilePath.replace(/\\/g, '/').toLowerCase();
+      const normalizedProd = productionFile.replace(/\\/g, '/').toLowerCase();
+      if (normalizedTarget === normalizedProd) {
+        errors.push(`Refusing to target production source file: ${candidate.testFilePath}`);
+      }
+    }
+  }
+
+  return {
+    isValid: errors.length === 0,
+    errors,
+  };
+}
+
+export function parseTirionResult(
+  stdout: string,
+  format: TirionOutputFormat = DEFAULT_OUTPUT_FORMAT
+): { candidate: GeneratedTestCandidate | null; error?: string } {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) {
+    return { candidate: null, error: 'Tirion produced empty stdout' };
+  }
+
+  if (format === 'text') {
+    return {
+      candidate: {
+        code: trimmed,
+      },
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { candidate: null, error: 'Malformed JSON output from Tirion CLI' };
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    return { candidate: null, error: 'Unexpected Tirion result-json schema' };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const code =
+    typeof record.code === 'string'
+      ? record.code
+      : typeof record.result === 'string'
+        ? record.result
+        : typeof record.output === 'string'
+          ? record.output
+          : '';
+
+  if (code.trim().length === 0) {
+    return { candidate: null, error: 'Tirion result-json did not contain test code' };
+  }
+
+  const testFilePath = typeof record.testFilePath === 'string' ? record.testFilePath : undefined;
+  const explanation = typeof record.explanation === 'string' ? record.explanation : undefined;
+
+  return {
+    candidate: {
+      code,
+      ...(testFilePath ? { testFilePath } : {}),
+      ...(explanation ? { explanation } : {}),
+    },
+  };
+}
+
+export const defaultTirionExecutor: TirionExecutor = async (
+  args: string[],
+  config: TirionConfig,
+  terminateProcess: (child: ChildProcess) => void = defaultTerminateProcess
+): Promise<TirionExecutionResult> => {
+  const executable = config.executablePath ?? DEFAULT_EXECUTABLE;
+  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  return new Promise<TirionExecutionResult>((resolve) => {
+    // Pass args as an array without shell interpolation.
+    const child = spawn(executable, args, {
+      cwd: config.workspaceDir,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (result: TirionExecutionResult) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            terminateProcess(child);
+          }, timeoutMs)
+        : undefined;
+
+    child.on('error', (err) => {
+      finish({
+        exitCode: null,
+        timedOut,
+        stdout,
+        stderr,
+        spawnError: err.message,
+      });
+    });
+
+    child.on('close', (code, signal) => {
+      finish({
+        exitCode: code,
+        timedOut,
+        signal,
+        stdout,
+        stderr,
+      });
+    });
+  });
+};
+
+export async function generateTests(
+  request: TestGenerationRequest,
+  config: TirionConfig,
+  deps: TirionAdapterDeps = {}
+): Promise<TestGenerationResult> {
+  const execute = deps.execute ?? defaultTirionExecutor;
+  const terminateProcess = deps.terminateProcess ?? defaultTerminateProcess;
+  const now = deps.now ?? Date.now;
+  const format = request.outputFormat ?? config.outputFormat ?? DEFAULT_OUTPUT_FORMAT;
+
+  const startedAt = now();
+  const prompt = buildTestGenerationPrompt(request);
+  const args = ['--prompt', prompt, '--format', format];
+  if (config.provider) {
+    args.push('--provider', config.provider);
+  }
+  if (config.model) {
+    args.push('--model', config.model);
+  }
+
+  let execResult: TirionExecutionResult;
+  try {
+    execResult = await execute(args, config, terminateProcess);
+  } catch (err) {
+    return {
+      status: 'FAILED',
+      durationMs: now() - startedAt,
+      exitCode: null,
+      generatedTests: null,
+      stdout: '',
+      stderr: '',
+      isValid: false,
+      validationErrors: ['Executor threw an unexpected error'],
+      errorMessage: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const durationMs = now() - startedAt;
+
+  if (execResult.spawnError) {
+    return {
+      status: 'FAILED',
+      durationMs,
+      exitCode: null,
+      generatedTests: null,
+      stdout: execResult.stdout,
+      stderr: execResult.stderr,
+      isValid: false,
+      validationErrors: ['Tirion CLI failed to spawn'],
+      errorMessage: `Spawn failure: ${execResult.spawnError}`,
+    };
+  }
+
+  if (execResult.timedOut) {
+    return {
+      status: 'TIMED_OUT',
+      durationMs,
+      exitCode: execResult.exitCode,
+      generatedTests: null,
+      stdout: execResult.stdout,
+      stderr: execResult.stderr,
+      isValid: false,
+      validationErrors: ['Tirion CLI timed out before returning output'],
+      errorMessage: `Tirion CLI timed out after ${config.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms`,
+    };
+  }
+
+  if (execResult.exitCode !== 0) {
+    const providerHint = /provider|api key|auth/i.test(execResult.stderr)
+      ? ' (check Tirion provider configuration)'
+      : '';
+    const reason =
+      execResult.exitCode === null
+        ? `Tirion CLI terminated unexpectedly${execResult.signal ? ` (signal: ${execResult.signal})` : ''}`
+        : `Tirion CLI exited with non-zero code ${execResult.exitCode}${providerHint}`;
+
+    return {
+      status: 'FAILED',
+      durationMs,
+      exitCode: execResult.exitCode,
+      generatedTests: null,
+      stdout: execResult.stdout,
+      stderr: execResult.stderr,
+      isValid: false,
+      validationErrors: [reason],
+      errorMessage: reason,
+    };
+  }
+
+  const parsed = parseTirionResult(execResult.stdout, format);
+  if (parsed.error) {
+    return {
+      status: 'FAILED',
+      durationMs,
+      exitCode: execResult.exitCode,
+      generatedTests: null,
+      stdout: execResult.stdout,
+      stderr: execResult.stderr,
+      isValid: false,
+      validationErrors: [parsed.error],
+      errorMessage: parsed.error,
+    };
+  }
+
+  const validation = validateGeneratedTests(parsed.candidate, config, request.mutatedFile);
+
+  return {
+    status: validation.isValid ? 'COMPLETED' : 'FAILED',
+    durationMs,
+    exitCode: execResult.exitCode,
+    generatedTests: parsed.candidate,
+    stdout: execResult.stdout,
+    stderr: execResult.stderr,
+    isValid: validation.isValid,
+    validationErrors: validation.errors,
+    ...(validation.isValid ? {} : { errorMessage: validation.errors.join('; ') }),
+  };
+}
