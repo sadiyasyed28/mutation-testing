@@ -5,111 +5,53 @@
 **Fixture:** `fixtures/pricing/`  
 **Tests:** `test/stryker.adapter.test.ts`
 
-## 1. Installation
+## 1. Execution Lifecycle
 
-Dev dependencies installed in root `package.json`:
+1. Generate a unique run ID (`randomUUID()`) and allocate an isolated report directory (`reports/mutation/run-<runId>/mutation-report.json`).
+2. Execute Stryker inside `modulePath` with a configurable `timeBudget` (ms), capturing `stdout` and `stderr`.
+3. Enforce timeout using `defaultTerminateProcess`:
+   - **Windows:** `taskkill /pid <pid> /T /F` to terminate the entire process tree and avoid orphaned workers.
+   - **Unix:** `SIGTERM`.
+4. Read and validate the JSON report if present.
+5. Return a structured `MutationResult` including `status`, `isComplete`, `durationMs`, `reportPath`, and any `errorMessage`.
+6. Clean up the unique report directory if the executor throws before completing.
 
-- `@stryker-mutator/core`
-- `@stryker-mutator/typescript-checker`
-- `@stryker-mutator/vitest-runner`
-- `typescript`
-- `vitest`
-- `@types/node`
+## 2. Execution Statuses
 
-> Note: On Windows PowerShell where `npm.ps1` is blocked by execution policy, use `npm.cmd` and `npx.cmd` with `C:\Program Files\nodejs` on `PATH`.
+| Status | Meaning | `isComplete` |
+| --- | --- | --- |
+| `COMPLETED` | Process exited `0` and a valid JSON report was parsed. | `true` |
+| `PARTIAL` | Process timed out or exited non-zero, **but** a valid JSON report was available on disk. | `false` |
+| `TIMED_OUT` | Process timed out before a usable JSON report was written. | `false` |
+| `FAILED` | Spawn error, missing/malformed report, or unexpected termination without a usable report. | `false` |
 
-## 2. Configuration
+Missing reports are **never** classified as zero survivors.
 
-Fixture configuration lives in `fixtures/pricing/stryker.config.json`:
+## 3. Partial-Result Limitations (Honest Assessment)
 
-```json
-{
-  "$schema": "../../node_modules/@stryker-mutator/core/schema/stryker-schema.json",
-  "reporters": ["clear-text", "json"],
-  "jsonReporter": {
-    "fileName": "reports/mutation/mutation-report.json"
-  },
-  "testRunner": "vitest",
-  "mutate": ["src/**/*.ts"],
-  "timeoutMS": 10000
-}
-```
+- **Stryker's built-in `json` reporter does not write incremental reports during a run.** It writes `mutation-report.json` once when the run completes (`onMutationTestReportReady`).
+- Therefore, if Stryker is terminated mid-run before that file is written, no partial JSON report exists on disk and the adapter honestly returns `TIMED_OUT` with `total: 0` and `errors: 1`.
+- If a valid report **is** already present on disk when timeout or non-zero exit occurs, the adapter parses it and returns `PARTIAL` with `isComplete: false`.
 
-## 3. Execution
+## 4. Report Isolation & Stale-Report Prevention
 
-Run Stryker directly on the fixture:
-
-```powershell
-Set-Location fixtures/pricing
-..\..\node_modules\.bin\stryker.cmd run
-```
-
-Programmatic adapter usage:
-
-```ts
-import { runMutation } from './src/adapters/stryker.js';
-
-const result = await runMutation('./fixtures/pricing', 60_000);
-```
-
-`runMutation` accepts an optional `deps` parameter (`execute`, `readReport`, `reportRelativePath`) for dependency injection and unit testing.
-
-## 4. JSON Report Structure
-
-Stryker's `json` reporter outputs `reports/mutation/mutation-report.json` with a `files` map where each entry contains a `mutants` array:
-
-- `id`: unique mutant identifier
-- `mutatorName`: mutation operator name (e.g., `EqualityOperator`, `ConditionalExpression`)
-- `status`: `Killed`, `Survived`, `Timeout`, `NoCoverage`, `Ignored`, `Equivalent`, `RuntimeError`, or `CompileError`
-- `location.start.line`: 1-based line number in the mutated source file
+- Each execution generates a unique directory: `reports/mutation/run-<runId>/mutation-report.json`.
+- Concurrent runs do not overwrite one another's report paths.
+- Stale reports from previous runs are never reused.
 
 ## 5. Mutation Score Calculation
-
-Implements the PRD formula:
 
 ```text
 mutationScore = (killed + timeout) / validMutants * 100
 ```
 
 - `Ignored` and `Equivalent` mutants are excluded from `validMutants`.
-- Unclassified mutants are **not** silently treated as equivalent.
+- Unknown/unclassified statuses are **not** silently treated as equivalent (they remain in `validMutants`).
 - `RuntimeError` and `CompileError` are counted in `errors`.
 - Division by zero safely returns `0`.
 
-## 6. Error Handling
+## 6. Verified Results
 
-- Execution failures or missing JSON reports increment `errors` and never produce fake surviving mutants.
-- Malformed JSON reports return `emptyMutationResult(1)`.
-- Timeouts send `SIGTERM` to the Stryker process, preserve any partial JSON report written to disk, and increment `errors`.
-
-## 7. Smoke-Test Results (`fixtures/pricing`)
-
-Executed Stryker against `fixtures/pricing/src/discount.ts`:
-
-- **Mutants instrumented:** 20
-- **Killed:** 15
-- **Timeout:** 0
-- **Survived:** 5
-- **No Coverage:** 0
-- **Errors:** 0
-- **Mutation Score:** **75.00%**
-- **Report generated:** `fixtures/pricing/reports/mutation/mutation-report.json`
-- **Duration:** 11 seconds
-
-Surviving mutants:
-1. `src/discount.ts:2` — `EqualityOperator` (`price < 0` → `price <= 0`)
-2. `src/discount.ts:2` — `ConditionalExpression` (`percentage < 0` → `false`)
-3. `src/discount.ts:2` — `EqualityOperator` (`percentage < 0` → `percentage <= 0`)
-4. `src/discount.ts:3` — `StringLiteral` (error message replaced with `""`)
-5. `src/discount.ts:5` — `EqualityOperator` (`percentage > 100` → `percentage >= 100`)
-
-## 8. Unit Test Results
-
-```text
- RUN  v5.1.2 C:/mutation-testing
-
- ✓ test/stryker.adapter.test.ts (10 tests) 11ms
-
- Test Files  1 passed (1)
-      Tests  10 passed (10)
-```
+- **TypeScript build (`tsc -p tsconfig.json`):** passed (0 errors).
+- **Vitest unit tests (`test/stryker.adapter.test.ts`):** 13 passed (13) in `22ms`.
+- **Real Stryker fixture (`fixtures/pricing/src/discount.ts`):** 20 mutants instrumented, 15 killed, 5 survived, 0 timeout, 0 no coverage, 0 errors, **75.00%** mutation score.
