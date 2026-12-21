@@ -77,6 +77,7 @@ describe('Mutator Agent', () => {
   it('1. executes a single module plan successfully', async () => {
     const report = await executeMutationPlan(makePlan(), baseConfig, {
       runStryker: vi.fn().mockResolvedValue(makeStrykerResult()),
+      verifySourceIntegrity: vi.fn().mockResolvedValue('VERIFIED'),
     });
 
     expect(report.completeModules).toBe(1);
@@ -96,7 +97,10 @@ describe('Mutator Agent', () => {
       makePlannedModule({ moduleId: 'm2', sourcePath: 'src/b.ts' }),
     ]);
 
-    const report = await executeMutationPlan(plan, baseConfig, { runStryker });
+    const report = await executeMutationPlan(plan, baseConfig, {
+      runStryker,
+      verifySourceIntegrity: vi.fn().mockResolvedValue('VERIFIED'),
+    });
     expect(order).toEqual(['call-1', 'call-2']);
     expect(report.completeModules).toBe(2);
   });
@@ -141,7 +145,10 @@ describe('Mutator Agent', () => {
     // Force valid flag to test runtime budget guard
     plan.totalMutationBudgetMs = 20_000;
     const runStryker2 = vi.fn().mockResolvedValue(makeStrykerResult({ durationMs: 20_000 }));
-    const report = await executeMutationPlan(plan, baseConfig, { runStryker: runStryker2 });
+    const report = await executeMutationPlan(plan, baseConfig, {
+      runStryker: runStryker2,
+      verifySourceIntegrity: vi.fn().mockResolvedValue('VERIFIED'),
+    });
     expect(report.moduleResults).toHaveLength(1);
     expect(report.warnings.some((w) => /budget exhausted/i.test(w))).toBe(true);
   });
@@ -203,7 +210,11 @@ describe('Mutator Agent', () => {
       makePlannedModule({ moduleId: 'm2' }),
     ]);
 
-    const report = await executeMutationPlan(plan, { ...baseConfig, failurePolicy: 'STOP' }, { runStryker });
+    const report = await executeMutationPlan(
+      plan,
+      { ...baseConfig, failurePolicy: 'STOP' },
+      { runStryker, verifySourceIntegrity: vi.fn().mockResolvedValue('VERIFIED') }
+    );
     expect(runStryker).toHaveBeenCalledTimes(1);
     expect(report.warnings.some((w) => /STOP policy/i.test(w))).toBe(true);
   });
@@ -342,5 +353,54 @@ describe('Mutator Agent', () => {
 
     expect(modResult.sourceIntegrity).toBe('UNCERTAIN');
     expect(modResult.requiresManualInspection).toBe(true);
+  });
+
+  it('19. fails closed to UNCERTAIN when no integrity checker is provided', async () => {
+    const modResult = await executeModuleMutation(
+      'plan-1',
+      makePlannedModule(),
+      baseConfig,
+      10_000,
+      { runStryker: vi.fn().mockResolvedValue(makeStrykerResult()) }
+    );
+
+    expect(modResult.sourceIntegrity).toBe('UNCERTAIN');
+    expect(modResult.requiresManualInspection).toBe(true);
+  });
+
+  it('20. halts execution under CONTINUE policy when no integrity checker is provided', async () => {
+    const runStryker = vi.fn().mockResolvedValue(makeStrykerResult());
+    const plan = makePlan([
+      makePlannedModule({ moduleId: 'm1' }),
+      makePlannedModule({ moduleId: 'm2' }),
+    ]);
+
+    const report = await executeMutationPlan(
+      plan,
+      { ...baseConfig, failurePolicy: 'CONTINUE' },
+      { runStryker }
+    );
+
+    expect(runStryker).toHaveBeenCalledTimes(1);
+    expect(report.requiresManualInspection).toBe(true);
+    expect(report.warnings.some((w) => /source restoration uncertain/i.test(w))).toBe(true);
+  });
+
+  it('21. halts execution when integrity checker returns COMPROMISED', async () => {
+    const runStryker = vi.fn().mockResolvedValue(makeStrykerResult());
+    const plan = makePlan([
+      makePlannedModule({ moduleId: 'm1' }),
+      makePlannedModule({ moduleId: 'm2' }),
+    ]);
+
+    const report = await executeMutationPlan(
+      plan,
+      { ...baseConfig, failurePolicy: 'CONTINUE' },
+      { runStryker, verifySourceIntegrity: vi.fn().mockResolvedValue('COMPROMISED') }
+    );
+
+    expect(runStryker).toHaveBeenCalledTimes(1);
+    expect(report.moduleResults[0]?.sourceIntegrity).toBe('COMPROMISED');
+    expect(report.requiresManualInspection).toBe(true);
   });
 });

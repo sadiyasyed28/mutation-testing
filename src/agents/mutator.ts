@@ -157,8 +157,7 @@ export async function executeModuleMutation(
   deps: MutatorDeps = {}
 ): Promise<ModuleMutationResult> {
   const runStryker = deps.runStryker ?? runMutation;
-  const verifyIntegrity =
-    deps.verifySourceIntegrity ?? (async () => 'VERIFIED' as SourceIntegrityStatus);
+  const verifyIntegrity = deps.verifySourceIntegrity;
 
   const moduleDir = path.resolve(config.workspaceDir);
   const perModuleCap = config.perModuleMaxBudgetMs ?? module.executionConstraints.maxTimeBudgetMs;
@@ -166,8 +165,8 @@ export async function executeModuleMutation(
 
   const result = await runStryker(moduleDir, effectiveBudget, deps.strykerDeps);
 
-  let sourceIntegrity: SourceIntegrityStatus = 'VERIFIED';
-  if (result.status !== 'COMPLETED') {
+  let sourceIntegrity: SourceIntegrityStatus = 'UNCERTAIN';
+  if (verifyIntegrity) {
     try {
       sourceIntegrity = await verifyIntegrity(moduleDir, module.sourcePath);
     } catch {
