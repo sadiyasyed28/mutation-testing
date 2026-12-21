@@ -19,10 +19,12 @@
 
 `redactSecrets(text, sensitiveValues?)` redacts Bearer tokens, Authorization headers, common provider prefixes (`squ_`, `ghp_`, `sk-`, `AIza`), env assignments, and explicit `sensitiveValues` from `TestRunOutcome.summary`, `TestRunOutcome.errorMessage`, `VerificationEvidence.summary`, and `VerificationEvidence.errorMessage`.
 
-## 3. Sandbox Limitations
+## 3. Sandbox Limitations & Runtime Assessment
 
 - A temporary directory or `git worktree` alone is **not** a security sandbox.
 - `SandboxRunner` is an abstract interface; no concrete OS-level container/sandbox is implemented in this repository yet.
+- **Host Runtime Probe (Task 8.2):** `docker` and `podman` are not installed on this Windows host (`wsl.exe` is present, but WSL alone does not enforce network-disabled, capability-dropped, CPU/memory-limited isolation).
+- Per fail-closed policy, no pretend sandbox was implemented: `verifyCandidateTest()` returns `BLOCKED` (`BLOCKED_SANDBOX_UNAVAILABLE`) unless a concrete `SandboxRunner` independently verifies all four `SandboxIsolationCapabilities`.
 
 ## 4. Verification States
 
