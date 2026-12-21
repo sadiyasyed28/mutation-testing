@@ -184,6 +184,36 @@ export function validateGeneratedTests(
   };
 }
 
+const CODE_FENCE_RE = /```(ts|typescript|tsx|js|javascript|jsx|mjs|cjs)?\s*\r?\n([\s\S]*?)```/gi;
+
+function extractExecutableCode(
+  rawText: string
+): { code: string; explanation?: string; error?: string } {
+  const matches = [...rawText.matchAll(CODE_FENCE_RE)];
+  if (matches.length === 0) {
+    return { code: rawText.trim() };
+  }
+
+  let selected = matches[0]!;
+  if (matches.length > 1) {
+    const testBlocks = matches.filter((m) => {
+      const body = m[2] ?? '';
+      return /\b(it|test|describe)\s*\(/.test(body) && /\bexpect\s*\(/.test(body);
+    });
+    if (testBlocks.length !== 1) {
+      return { code: '', error: 'Ambiguous Tirion response: multiple code blocks returned' };
+    }
+    selected = testBlocks[0]!;
+  }
+
+  const code = (selected[2] ?? '').trim();
+  const prose = rawText.replace(selected[0], '').trim();
+  return {
+    code,
+    ...(prose.length > 0 ? { explanation: prose } : {}),
+  };
+}
+
 export function parseTirionResult(
   stdout: string,
   format: TirionOutputFormat = DEFAULT_OUTPUT_FORMAT
@@ -194,9 +224,17 @@ export function parseTirionResult(
   }
 
   if (format === 'text') {
+    const extracted = extractExecutableCode(trimmed);
+    if (extracted.error) {
+      return { candidate: null, error: extracted.error };
+    }
+    if (extracted.code.length === 0) {
+      return { candidate: null, error: 'Tirion produced empty test code' };
+    }
     return {
       candidate: {
-        code: trimmed,
+        code: extracted.code,
+        ...(extracted.explanation ? { explanation: extracted.explanation } : {}),
       },
     };
   }
@@ -213,7 +251,7 @@ export function parseTirionResult(
   }
 
   const record = parsed as Record<string, unknown>;
-  const code =
+  const rawCode =
     typeof record.final_text === 'string'
       ? record.final_text
       : typeof record.code === 'string'
@@ -224,16 +262,25 @@ export function parseTirionResult(
             ? record.output
             : '';
 
-  if (code.trim().length === 0) {
+  if (rawCode.trim().length === 0) {
+    return { candidate: null, error: 'Tirion result-json did not contain test code' };
+  }
+
+  const extracted = extractExecutableCode(rawCode);
+  if (extracted.error) {
+    return { candidate: null, error: extracted.error };
+  }
+  if (extracted.code.length === 0) {
     return { candidate: null, error: 'Tirion result-json did not contain test code' };
   }
 
   const testFilePath = typeof record.testFilePath === 'string' ? record.testFilePath : undefined;
-  const explanation = typeof record.explanation === 'string' ? record.explanation : undefined;
+  const explanation =
+    typeof record.explanation === 'string' ? record.explanation : extracted.explanation;
 
   return {
     candidate: {
-      code,
+      code: extracted.code,
       ...(testFilePath ? { testFilePath } : {}),
       ...(explanation ? { explanation } : {}),
     },
@@ -347,7 +394,8 @@ export async function generateTests(
     '--timeout',
     String(timeoutSeconds),
     '--format',
-    format
+    format,
+    '--no-memory-auto-save'
   );
   if (config.ephemeral ?? true) {
     args.push('--ephemeral');

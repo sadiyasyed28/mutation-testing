@@ -317,6 +317,7 @@ describe('Tirion CLI adapter', () => {
         '45',
         '--format',
         'result-json',
+        '--no-memory-auto-save',
         '--ephemeral',
       ])
     );
@@ -380,5 +381,83 @@ describe('Tirion CLI adapter', () => {
     });
     expect(throwRes.errorMessage).not.toContain('AIzaSyThrownSecret999');
     expect(throwRes.errorMessage).toContain('[REDACTED]');
+  });
+
+  it('23. extracts TypeScript fenced code block and preserves explanation prose', () => {
+    const markdown = [
+      'Here is the test:',
+      '```ts',
+      'import { expect, it } from "vitest";',
+      'it("allows zero", () => { expect(calculateDiscount(0, 10)).toBe(0); });',
+      '```',
+      'This kills the boundary mutant.',
+    ].join('\n');
+
+    const parsed = parseTirionResult(JSON.stringify({ final_text: markdown }), 'result-json');
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.candidate?.code).toBe(
+      'import { expect, it } from "vitest";\nit("allows zero", () => { expect(calculateDiscount(0, 10)).toBe(0); });'
+    );
+    expect(parsed.candidate?.explanation).toContain('Here is the test:');
+    expect(parsed.candidate?.explanation).toContain('This kills the boundary mutant.');
+  });
+
+  it('24. extracts JavaScript fenced code block', () => {
+    const markdown = '```js\nit("works", () => { expect(1).toBe(1); });\n```';
+    const parsed = parseTirionResult(JSON.stringify({ final_text: markdown }), 'result-json');
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.candidate?.code).toBe('it("works", () => { expect(1).toBe(1); });');
+  });
+
+  it('25. rejects ambiguous multiple test code blocks', () => {
+    const markdown = [
+      'Option A:',
+      '```ts',
+      'it("a", () => { expect(1).toBe(1); });',
+      '```',
+      'Option B:',
+      '```ts',
+      'it("b", () => { expect(2).toBe(2); });',
+      '```',
+    ].join('\n');
+
+    const parsed = parseTirionResult(JSON.stringify({ final_text: markdown }), 'result-json');
+    expect(parsed.candidate).toBeNull();
+    expect(parsed.error).toMatch(/ambiguous/i);
+  });
+
+  it('26. preserves plain TypeScript response without Markdown fences', () => {
+    const plain = 'import { expect, it } from "vitest";\nit("adds", () => { expect(1 + 1).toBe(2); });';
+    const parsed = parseTirionResult(JSON.stringify({ final_text: plain }), 'result-json');
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.candidate?.code).toBe(plain);
+    expect(parsed.candidate?.explanation).toBeUndefined();
+  });
+
+  it('27. selects the single test block when multiple code blocks exist', () => {
+    const markdown = [
+      'Original function:',
+      '```ts',
+      'export function add(a: number, b: number) { return a + b; }',
+      '```',
+      'Test:',
+      '```ts',
+      'it("adds", () => { expect(add(1, 2)).toBe(3); });',
+      '```',
+    ].join('\n');
+
+    const parsed = parseTirionResult(JSON.stringify({ final_text: markdown }), 'result-json');
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.candidate?.code).toBe('it("adds", () => { expect(add(1, 2)).toBe(3); });');
+    expect(parsed.candidate?.explanation).toContain('Original function:');
+  });
+
+  it('28. rejects an empty fenced code block inside result-json', () => {
+    const parsed = parseTirionResult(
+      JSON.stringify({ final_text: 'Explanation\n```ts\n   \n```' }),
+      'result-json'
+    );
+    expect(parsed.candidate).toBeNull();
+    expect(parsed.error).toMatch(/did not contain test code/i);
   });
 });
