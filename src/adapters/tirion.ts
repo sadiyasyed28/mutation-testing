@@ -15,6 +15,11 @@ export interface TirionConfig {
   provider?: string;
   model?: string;
   approvedTestRoot?: string;
+  maxModelRequests?: number;
+  mode?: string;
+  access?: string;
+  promptPermissionMode?: string;
+  ephemeral?: boolean;
 }
 
 /**
@@ -321,13 +326,33 @@ export async function generateTests(
 
   const startedAt = now();
   const prompt = buildTestGenerationPrompt(request);
-  const args = ['--prompt', prompt, '--format', format];
+  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const args: string[] = [];
   if (config.provider) {
     args.push('--build-provider-profile', config.provider);
   }
   if (config.model) {
     args.push('--build-base-model', config.model);
   }
+  args.push(
+    '--mode',
+    config.mode ?? 'build',
+    '--access',
+    config.access ?? 'manual',
+    '--prompt-permission-mode',
+    config.promptPermissionMode ?? 'fail-on-ask',
+    '--max-model-requests',
+    String(config.maxModelRequests ?? 1),
+    '--timeout',
+    String(timeoutSeconds),
+    '--format',
+    format
+  );
+  if (config.ephemeral ?? true) {
+    args.push('--ephemeral');
+  }
+  args.push('--prompt', prompt);
 
   let execResult: TirionExecutionResult;
   try {
@@ -342,7 +367,7 @@ export async function generateTests(
       stderr: '',
       isValid: false,
       validationErrors: ['Executor threw an unexpected error'],
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
     };
   }
 
@@ -355,10 +380,10 @@ export async function generateTests(
       exitCode: null,
       generatedTests: null,
       stdout: execResult.stdout,
-      stderr: execResult.stderr,
+      stderr: redactSecrets(execResult.stderr),
       isValid: false,
       validationErrors: ['Tirion CLI failed to spawn'],
-      errorMessage: `Spawn failure: ${execResult.spawnError}`,
+      errorMessage: redactSecrets(`Spawn failure: ${execResult.spawnError}`),
     };
   }
 

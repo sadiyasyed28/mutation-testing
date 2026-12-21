@@ -289,4 +289,96 @@ describe('Tirion CLI adapter', () => {
     expect(result.stderr).not.toContain('AIzaSyFakeSecret12345');
     expect(result.stderr).toContain('[REDACTED]');
   });
+
+  it('20. passes default execution control flags before --prompt with timeout in seconds', async () => {
+    const execute = vi.fn().mockResolvedValue({
+      exitCode: 0,
+      timedOut: false,
+      stdout: JSON.stringify({ final_text: 'it("ok", () => {});' }),
+      stderr: '',
+    });
+
+    await generateTests(baseRequest, { ...baseConfig, timeoutMs: 45_000 }, { execute });
+
+    const args = execute.mock.calls[0]?.[0] as string[];
+    const promptIndex = args.indexOf('--prompt');
+    expect(promptIndex).toBeGreaterThan(0);
+    expect(args.slice(0, promptIndex)).toEqual(
+      expect.arrayContaining([
+        '--mode',
+        'build',
+        '--access',
+        'manual',
+        '--prompt-permission-mode',
+        'fail-on-ask',
+        '--max-model-requests',
+        '1',
+        '--timeout',
+        '45',
+        '--format',
+        'result-json',
+        '--ephemeral',
+      ])
+    );
+  });
+
+  it('21. supports overriding execution controls and disabling --ephemeral', async () => {
+    const execute = vi.fn().mockResolvedValue({
+      exitCode: 0,
+      timedOut: false,
+      stdout: JSON.stringify({ final_text: 'it("ok", () => {});' }),
+      stderr: '',
+    });
+
+    await generateTests(
+      baseRequest,
+      {
+        ...baseConfig,
+        timeoutMs: 1200,
+        maxModelRequests: 3,
+        mode: 'plan',
+        access: 'auto',
+        promptPermissionMode: 'allow',
+        ephemeral: false,
+      },
+      { execute }
+    );
+
+    const args = execute.mock.calls[0]?.[0] as string[];
+    expect(args).toEqual(
+      expect.arrayContaining([
+        '--mode',
+        'plan',
+        '--access',
+        'auto',
+        '--prompt-permission-mode',
+        'allow',
+        '--max-model-requests',
+        '3',
+        '--timeout',
+        '2',
+      ])
+    );
+    expect(args).not.toContain('--ephemeral');
+  });
+
+  it('22. redacts secrets from spawn failures and unexpected executor errors', async () => {
+    const spawnRes = await generateTests(baseRequest, baseConfig, {
+      execute: vi.fn().mockResolvedValue({
+        exitCode: null,
+        timedOut: false,
+        stdout: '',
+        stderr: '',
+        spawnError: 'ENOENT with Bearer ghp_secretToken123456',
+      }),
+    });
+    expect(spawnRes.errorMessage).not.toContain('ghp_secretToken123456');
+    expect(spawnRes.errorMessage).toContain('[REDACTED]');
+
+    const throwRes = await generateTests(baseRequest, baseConfig, {
+      execute: vi.fn().mockRejectedValue(new Error('Crash with AIzaSyThrownSecret999')),
+    });
+    expect(throwRes.errorMessage).not.toContain('AIzaSyThrownSecret999');
+    expect(throwRes.errorMessage).toContain('[REDACTED]');
+  });
 });
