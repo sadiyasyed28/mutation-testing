@@ -5,6 +5,7 @@ interface RunStatusIndicatorProps {
 }
 
 const STATUS_CONFIG: Record<RunStatus, { label: string; color: string }> = {
+  queued: { label: 'Queued', color: 'var(--text-muted)' },
   completed: { label: 'Completed', color: 'var(--status-success)' },
   running: { label: 'Running', color: 'var(--status-running)' },
   interrupted: { label: 'Interrupted', color: 'var(--status-warning)' },

@@ -9,11 +9,14 @@ import type {
 import { AttentionItems } from './AttentionItems';
 import { ExecutionFailures } from './ExecutionFailures';
 import { ExecutionSummary } from './ExecutionSummary';
+import { ModelUsageSection } from './ModelUsageSection';
+import type { ModelUsageData } from '../types/report';
 
 interface AdvancedReportsAccordionProps {
   attentionItems: AttentionItem[];
   failures: ExecutionFailure[];
   executionSummary: ExecutionSummaryData;
+  modelUsage?: ModelUsageData | null;
   onOpenEvidence?: () => void;
 }
 
@@ -21,6 +24,7 @@ export function AdvancedReportsAccordion({
   attentionItems,
   failures,
   executionSummary,
+  modelUsage,
   onOpenEvidence,
 }: AdvancedReportsAccordionProps) {
   const [isOpen, setIsOpen] = useState(false);
@@ -93,6 +97,10 @@ export function AdvancedReportsAccordion({
                   summary={executionSummary}
                   onOpenEvidence={onOpenEvidence}
                 />
+              </div>
+
+              <div className="border-t border-[var(--border)] pt-6">
+                <ModelUsageSection usage={modelUsage} />
               </div>
             </div>
           </motion.div>

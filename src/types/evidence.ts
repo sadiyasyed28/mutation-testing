@@ -33,6 +33,15 @@ export interface AgentExecutionRecord {
   description: string;
   result: string;
   status: AgentStatus;
+  currentTask?: string;
+  currentModule?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  duration?: string;
+  inputReceived?: string;
+  outputProduced?: string;
+  handoffTo?: string;
+  eventId?: string;
 }
 
 export type LogLevel = 'INFO' | 'PASS' | 'WARN' | 'ERROR';

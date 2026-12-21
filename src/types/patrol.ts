@@ -61,7 +61,7 @@ export const INITIAL_VALIDATION_STAGES: ValidationStage[] = [
   { id: 'runtime', label: 'Checking Tirion and Omega runtime.', status: 'pending' },
 ];
 
-export type RunStatus = 'completed' | 'running' | 'interrupted' | 'failed';
+export type RunStatus = 'queued' | 'running' | 'interrupted' | 'completed' | 'failed';
 
 export interface PatrolRun {
   id: string;

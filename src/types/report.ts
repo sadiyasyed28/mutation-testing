@@ -1,7 +1,13 @@
 import type { RunStatus } from './patrol';
 
 export type ModuleAcceptanceStatus = 'accepted' | 'rejected' | 'skipped';
-export type QualityGateStatus = 'passed' | 'failed' | 'none';
+export type QualityGateStatus =
+  | 'passed'
+  | 'failed'
+  | 'pending'
+  | 'unavailable'
+  | 'not_evaluated'
+  | 'none';
 
 export interface ModuleResult {
   id: string;
@@ -53,6 +59,18 @@ export interface ExecutionSummaryData {
   recoveryTestStatus?: string;
 }
 
+export interface ModelUsageData {
+  provider: string;
+  model: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  spendingUsd: number;
+  spendingCapUsd: number | null;
+  isEstimate: boolean;
+}
+
 export interface MorningReportData {
   runId: string;
   runNumber: string;
@@ -75,4 +93,5 @@ export interface MorningReportData {
   attentionItems: AttentionItem[];
   failures: ExecutionFailure[];
   executionSummary: ExecutionSummaryData;
+  modelUsage?: ModelUsageData | null;
 }

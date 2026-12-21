@@ -11,6 +11,12 @@ const STATUS_META: Record<
   RunStatus,
   { label: string; dotColor: string; textColor: string; bgColor: string }
 > = {
+  queued: {
+    label: 'Queued',
+    dotColor: 'var(--text-muted)',
+    textColor: 'var(--text-secondary)',
+    bgColor: 'var(--bg-card-subtle)',
+  },
   completed: {
     label: 'Completed',
     dotColor: 'var(--status-success)',

@@ -1,4 +1,5 @@
 import type { Theme } from '../hooks/useTheme';
+import { BackendStatusIndicator } from './BackendStatusIndicator';
 import { GitHubIcon } from './GitHubIcon';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -74,6 +75,7 @@ export function Navbar({
         </div>
 
         <div className="flex items-center gap-1 sm:gap-2">
+          <BackendStatusIndicator />
           <ThemeToggle theme={theme} onToggle={onToggleTheme} />
           <a
             href={sourceRepositoryUrl}

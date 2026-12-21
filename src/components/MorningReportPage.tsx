@@ -74,6 +74,7 @@ export function MorningReportPage({
             attentionItems={report.attentionItems}
             failures={report.failures}
             executionSummary={report.executionSummary}
+            modelUsage={report.modelUsage}
             onOpenEvidence={onNavigateEvidence}
           />
         </main>
