@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+import { redactSecrets } from '../agents/verifier.js';
 import { defaultTerminateProcess } from './stryker.js';
 
 export type TirionExecutionStatus = 'COMPLETED' | 'TIMED_OUT' | 'FAILED';
@@ -234,12 +235,20 @@ export function parseTirionResult(
   };
 }
 
+export function resolveTirionExecutable(config: TirionConfig): string {
+  const explicit = config.executablePath?.trim();
+  if (explicit) return explicit;
+  const fromEnv = process.env.TIRION_EXECUTABLE?.trim();
+  if (fromEnv) return fromEnv;
+  return DEFAULT_EXECUTABLE;
+}
+
 export const defaultTirionExecutor: TirionExecutor = async (
   args: string[],
   config: TirionConfig,
   terminateProcess: (child: ChildProcess) => void = defaultTerminateProcess
 ): Promise<TirionExecutionResult> => {
-  const executable = config.executablePath ?? DEFAULT_EXECUTABLE;
+  const executable = resolveTirionExecutable(config);
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   return new Promise<TirionExecutionResult>((resolve) => {
@@ -314,10 +323,10 @@ export async function generateTests(
   const prompt = buildTestGenerationPrompt(request);
   const args = ['--prompt', prompt, '--format', format];
   if (config.provider) {
-    args.push('--provider', config.provider);
+    args.push('--build-provider-profile', config.provider);
   }
   if (config.model) {
-    args.push('--model', config.model);
+    args.push('--build-base-model', config.model);
   }
 
   let execResult: TirionExecutionResult;
@@ -382,10 +391,10 @@ export async function generateTests(
       exitCode: execResult.exitCode,
       generatedTests: null,
       stdout: execResult.stdout,
-      stderr: execResult.stderr,
+      stderr: redactSecrets(execResult.stderr),
       isValid: false,
       validationErrors: [reason],
-      errorMessage: reason,
+      errorMessage: redactSecrets(reason),
     };
   }
 

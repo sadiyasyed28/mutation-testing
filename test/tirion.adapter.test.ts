@@ -3,6 +3,7 @@ import {
   buildTestGenerationPrompt,
   generateTests,
   parseTirionResult,
+  resolveTirionExecutable,
   validateGeneratedTests,
   type TestGenerationRequest,
   type TirionConfig,
@@ -222,5 +223,70 @@ describe('Tirion CLI adapter', () => {
     const result = await generateTests(baseRequest, baseConfig, { execute, terminateProcess });
     expect(result.status).toBe('TIMED_OUT');
     expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('16. passes --build-provider-profile and --build-base-model instead of --provider/--model', async () => {
+    const execute = vi.fn().mockResolvedValue({
+      exitCode: 0,
+      timedOut: false,
+      stdout: JSON.stringify({ final_text: 'it("ok", () => {});' }),
+      stderr: '',
+    });
+
+    await generateTests(
+      baseRequest,
+      { ...baseConfig, provider: 'google', model: 'gemini-3.5-flash-lite' },
+      { execute }
+    );
+
+    const args = execute.mock.calls[0]?.[0] as string[];
+    expect(args).toContain('--build-provider-profile');
+    expect(args).toContain('google');
+    expect(args).toContain('--build-base-model');
+    expect(args).toContain('gemini-3.5-flash-lite');
+    expect(args).not.toContain('--provider');
+    expect(args).not.toContain('--model');
+  });
+
+  it('17. resolves executable path priority (config > TIRION_EXECUTABLE > default)', () => {
+    const orig = process.env.TIRION_EXECUTABLE;
+    try {
+      delete process.env.TIRION_EXECUTABLE;
+      expect(resolveTirionExecutable(baseConfig)).toBe('tirion');
+
+      process.env.TIRION_EXECUTABLE = 'C:\\Tools\\tirion.exe';
+      expect(resolveTirionExecutable(baseConfig)).toBe('C:\\Tools\\tirion.exe');
+
+      expect(
+        resolveTirionExecutable({ ...baseConfig, executablePath: 'D:\\Custom\\tirion.exe' })
+      ).toBe('D:\\Custom\\tirion.exe');
+    } finally {
+      if (orig !== undefined) process.env.TIRION_EXECUTABLE = orig;
+      else delete process.env.TIRION_EXECUTABLE;
+    }
+  });
+
+  it('18. extracts final_text from result-json output', () => {
+    const parsed = parseTirionResult(
+      JSON.stringify({ final_text: 'TIRION ADAPTER CONFIG VERIFIED' }),
+      'result-json'
+    );
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.candidate?.code).toBe('TIRION ADAPTER CONFIG VERIFIED');
+  });
+
+  it('19. redacts secrets from stderr on non-zero exit', async () => {
+    const result = await generateTests(baseRequest, baseConfig, {
+      execute: vi.fn().mockResolvedValue({
+        exitCode: 1,
+        timedOut: false,
+        stdout: '',
+        stderr: 'Auth failed with Bearer AIzaSyFakeSecret12345',
+      }),
+    });
+
+    expect(result.status).toBe('FAILED');
+    expect(result.stderr).not.toContain('AIzaSyFakeSecret12345');
+    expect(result.stderr).toContain('[REDACTED]');
   });
 });
