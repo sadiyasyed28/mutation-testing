@@ -2,10 +2,20 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CandidateTest } from '../src/agents/test-writer.js';
 import {
   aggregateVerificationResults,
+  reconstructMutatedSource,
+  redactSecrets,
   verifyCandidateTest,
+  type SandboxIsolationCapabilities,
   type SandboxRunner,
   type VerificationInput,
 } from '../src/agents/verifier.js';
+
+const fullIsolation: SandboxIsolationCapabilities = {
+  filesystemBounded: true,
+  processRestricted: true,
+  envSanitized: true,
+  networkRestricted: true,
+};
 
 function makeCandidate(overrides: Partial<CandidateTest> = {}): CandidateTest {
   return {
@@ -57,7 +67,7 @@ function makeInput(overrides: Partial<VerificationInput> = {}): VerificationInpu
     originalSource: 'if (price < 0) throw new Error();',
     mutatedSource: 'if (price <= 0) throw new Error();',
     sandboxConfig: {
-      isolationVerified: true,
+      isolation: fullIsolation,
       approvedTestRoot: 'test',
       timeoutMs: 5000,
     },
@@ -208,7 +218,7 @@ describe('Verifier Agent', () => {
     const res = await verifyCandidateTest(
       makeInput({
         candidate: makeCandidate({ testFilePath: 'src/discount.ts' }),
-        sandboxConfig: { isolationVerified: true },
+        sandboxConfig: { isolation: fullIsolation },
       }),
       { sandboxRunner: makeRunner() }
     );
@@ -260,7 +270,7 @@ describe('Verifier Agent', () => {
     const res = await verifyCandidateTest(
       makeInput({
         sandboxConfig: {
-          isolationVerified: true,
+          isolation: fullIsolation,
           approvedTestRoot: 'test',
           existingTestFiles: ['test/discount.boundary.test.ts'],
         },
@@ -299,10 +309,13 @@ describe('Verifier Agent', () => {
     expect(agg.needsYou).toBe(0);
   });
 
-  it('19. returns BLOCKED when isolationVerified is false', async () => {
+  it('19. returns BLOCKED when sandbox isolation capabilities are incomplete', async () => {
     const res = await verifyCandidateTest(
       makeInput({
-        sandboxConfig: { isolationVerified: false, approvedTestRoot: 'test' },
+        sandboxConfig: {
+          isolation: { ...fullIsolation, networkRestricted: false },
+          approvedTestRoot: 'test',
+        },
       }),
       { sandboxRunner: makeRunner() }
     );
@@ -313,6 +326,101 @@ describe('Verifier Agent', () => {
   it('20. returns NEEDS_YOU when mutatedSource equals originalSource', async () => {
     const res = await verifyCandidateTest(
       makeInput({ mutatedSource: 'if (price < 0) throw new Error();' }),
+      { sandboxRunner: makeRunner() }
+    );
+    expect(res.status).toBe('NEEDS_YOU');
+    expect(res.failureClassification).toBe('NEEDS_YOU_MUTANT_NOT_REPRODUCIBLE');
+  });
+
+  it('21. rejects candidate/mutant ID mismatch before execution', async () => {
+    const runner = makeRunner();
+    const res = await verifyCandidateTest(
+      makeInput({ expectedMutant: { mutantId: 'm-999', file: 'src/discount.ts', line: 2 } }),
+      { sandboxRunner: runner }
+    );
+    expect(res.status).toBe('REJECTED');
+    expect(res.failureClassification).toBe('REJECTED_INVALID_CANDIDATE');
+    expect(runner.createSandbox).not.toHaveBeenCalled();
+  });
+
+  it('22. rejects candidate file and line mismatch before execution', async () => {
+    const runner = makeRunner();
+    const fileMismatch = await verifyCandidateTest(
+      makeInput({ expectedMutant: { mutantId: 'm-1', file: 'src/other.ts', line: 2 } }),
+      { sandboxRunner: runner }
+    );
+    const lineMismatch = await verifyCandidateTest(
+      makeInput({ expectedMutant: { mutantId: 'm-1', file: 'src/discount.ts', line: 99 } }),
+      { sandboxRunner: runner }
+    );
+    expect(fileMismatch.failureClassification).toBe('REJECTED_INVALID_CANDIDATE');
+    expect(lineMismatch.failureClassification).toBe('REJECTED_INVALID_CANDIDATE');
+    expect(runner.createSandbox).not.toHaveBeenCalled();
+  });
+
+  it('23. redacts secrets from outcome summaries and error messages', async () => {
+    const fakeSecret = 'my-explicit-secret-value';
+    const runner = makeRunner({
+      runCandidateTest: vi.fn().mockResolvedValue({
+        passed: false,
+        exitCode: 1,
+        summary: `Failed with Bearer squ_abc1234567 and ${fakeSecret}`,
+        durationMs: 10,
+      }),
+    });
+
+    const res = await verifyCandidateTest(makeInput(), {
+      sandboxRunner: runner,
+      sensitiveValues: [fakeSecret],
+    });
+
+    expect(res.baselineResult?.summary).not.toContain('squ_abc1234567');
+    expect(res.baselineResult?.summary).not.toContain(fakeSecret);
+    expect(res.errorMessage).not.toContain(fakeSecret);
+    expect(redactSecrets('Authorization: Bearer tok_12345678')).toContain('[REDACTED]');
+  });
+
+  it('24. distinguishes existing project baseline failure from candidate failure', async () => {
+    const runner = makeRunner({
+      runProjectBaseline: vi.fn().mockResolvedValue({
+        passed: false,
+        exitCode: 1,
+        summary: 'Pre-existing broken test',
+        durationMs: 10,
+      }),
+    });
+
+    const res = await verifyCandidateTest(makeInput(), { sandboxRunner: runner });
+    expect(res.status).toBe('NEEDS_YOU');
+    expect(res.failureClassification).toBe('NEEDS_YOU_PROJECT_BASELINE_FAILURE');
+    expect(res.existingProjectBaseline?.passed).toBe(false);
+    expect(res.baselineResult).toBeNull();
+  });
+
+  it('25. reconstructs exact mutated source from mutantPatch and rejects out-of-bounds patches', async () => {
+    const reconstructed = reconstructMutatedSource('if (price < 0) throw new Error();', {
+      startLine: 1,
+      startColumn: 11,
+      endLine: 1,
+      endColumn: 12,
+      replacement: '<=',
+    });
+    expect(reconstructed).toBe('if (price <= 0) throw new Error();');
+
+    const badPatch = reconstructMutatedSource('short', {
+      startLine: 5,
+      startColumn: 1,
+      endLine: 5,
+      endColumn: 2,
+      replacement: 'x',
+    });
+    expect(badPatch).toBeNull();
+
+    const res = await verifyCandidateTest(
+      makeInput({
+        mutatedSource: undefined,
+        mutantPatch: { startLine: 5, startColumn: 1, endLine: 5, endColumn: 2, replacement: 'x' },
+      }),
       { sandboxRunner: makeRunner() }
     );
     expect(res.status).toBe('NEEDS_YOU');

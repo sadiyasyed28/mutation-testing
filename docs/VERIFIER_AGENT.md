@@ -4,35 +4,29 @@
 **Module:** `src/agents/verifier.ts`  
 **Tests:** `test/verifier.agent.test.ts`
 
-## 1. Verification Architecture
+## 1. Four-Stage Verification Flow
 
-The Verifier Agent independently evaluates untrusted `CandidateTest` objects produced by `src/agents/test-writer.ts`. It never trusts Tirion's explanation or claimed success.
+1. **Candidate & Traceability Validation:** Validates `mutantId`, `code`, path safety, non-overwrite, and `expectedMutant` (`mutantId`, `file`, `line`) before any execution.
+2. **Sandbox Isolation Gate:** Requires all four `SandboxIsolationCapabilities` (`filesystemBounded`, `processRestricted`, `envSanitized`, `networkRestricted`). If unavailable, returns `BLOCKED` without executing untrusted code.
+3. **Mutant Reproducibility:** Uses `mutatedSource` or exact `reconstructMutatedSource(originalSource, mutantPatch)` (never approximated from mutator name). Missing/invalid patches return `NEEDS_YOU_MUTANT_NOT_REPRODUCIBLE`.
+4. **Four Execution Stages:**
+   - **Stage A (Existing Project Baseline):** Runs `runProjectBaseline()` before introducing the candidate; failures return `NEEDS_YOU_PROJECT_BASELINE_FAILURE` so pre-existing failures are not blamed on the candidate.
+   - **Stage B (Candidate Baseline):** Candidate must **PASS** against `originalSource` (`REJECTED_BASELINE_FAILURE`).
+   - **Stage C (Mutant Verification):** Candidate must **FAIL** behaviorally against `mutatedSource` (`REJECTED_MUTANT_UNDETECTED` or `NEEDS_YOU_AMBIGUOUS_FAILURE`).
+   - **Stage D (Regression Suite):** Restores `originalSource` and runs regression tests (`REJECTED_REGRESSION_FAILURE`).
 
-Public functions:
-- `verifyCandidateTest(input, deps?)`
-- `runOriginalBaseline(sandbox, input, runner)`
-- `runMutantVerification(sandbox, input, runner)`
-- `runRegressionSuite(sandbox, input, runner)`
-- `evaluateVerificationResult(params)`
-- `aggregateVerificationResults(results)`
+## 2. Evidence Secret Redaction
 
-## 2. Verification Procedure
+`redactSecrets(text, sensitiveValues?)` redacts Bearer tokens, Authorization headers, common provider prefixes (`squ_`, `ghp_`, `sk-`, `AIza`), env assignments, and explicit `sensitiveValues` from `TestRunOutcome.summary`, `TestRunOutcome.errorMessage`, `VerificationEvidence.summary`, and `VerificationEvidence.errorMessage`.
 
-1. **Input & Path Validation:** Rejects missing mutant IDs, empty code, path traversal (`..`), production-file targets, and existing test-file overwrites (`REJECTED_INVALID_CANDIDATE`).
-2. **Sandbox Isolation Check:** Requires `sandboxConfig.isolationVerified === true` and an injected `SandboxRunner`; otherwise returns `BLOCKED` (`BLOCKED_SANDBOX_UNAVAILABLE`).
-3. **Mutant Reproducibility Check:** If `mutatedSource` is missing or identical to `originalSource`, returns `NEEDS_YOU` (`NEEDS_YOU_MUTANT_NOT_REPRODUCIBLE`).
-4. **Original Baseline:** Candidate must **PASS** against `originalSource` (`REJECTED_BASELINE_FAILURE` if it fails).
-5. **Mutant Verification:** Candidate must **FAIL** against `mutatedSource` for an assertion/behavioral reason. Compile errors, import errors, timeouts, and crashes return `NEEDS_YOU` (`NEEDS_YOU_AMBIGUOUS_FAILURE`). Passing against the mutant returns `REJECTED` (`REJECTED_MUTANT_UNDETECTED`).
-6. **Regression Suite:** Runs existing tests with the candidate included; distinguishes `targeted` vs `full` scope.
-7. **Cleanup:** Always cleans up the sandbox in `finally`.
+## 3. Sandbox Limitations
 
-## 3. Verification States
+- A temporary directory or `git worktree` alone is **not** a security sandbox.
+- `SandboxRunner` is an abstract interface; no concrete OS-level container/sandbox is implemented in this repository yet.
 
-- `ACCEPTED`: Baseline passed, mutant failed behaviorally, regression passed, integrity intact.
-- `REJECTED`: Invalid candidate, baseline failure, mutant undetected, or regression failure.
-- `NEEDS_YOU`: Mutant not reproducible or ambiguous failure (compile/import/timeout/crash).
-- `BLOCKED`: Sandbox unavailable, isolation unverified, or integrity violation.
+## 4. Verification States
 
-## 4. Future Mutator Agent Integration
-
-When Task 6 (Mutator Agent) is implemented, it should supply `originalSource` and the exact `mutatedSource` (or reproducible mutant patch) for each surviving mutant.
+- `ACCEPTED`: Stages A–D and integrity checks pass.
+- `REJECTED`: Invalid candidate, baseline failure, undetected mutant, or regression failure.
+- `NEEDS_YOU`: Project baseline failure, mutant not reproducible, or ambiguous failure (compile/import/timeout/crash).
+- `BLOCKED`: Sandbox unavailable, incomplete isolation capabilities, or integrity violation.

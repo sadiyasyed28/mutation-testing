@@ -11,11 +11,19 @@ export type FailureClassification =
   | 'REJECTED_INVALID_CANDIDATE'
   | 'NEEDS_YOU_MUTANT_NOT_REPRODUCIBLE'
   | 'NEEDS_YOU_AMBIGUOUS_FAILURE'
+  | 'NEEDS_YOU_PROJECT_BASELINE_FAILURE'
   | 'BLOCKED_SANDBOX_UNAVAILABLE'
   | 'BLOCKED_INTEGRITY_VIOLATION';
 
+export interface SandboxIsolationCapabilities {
+  filesystemBounded: boolean;
+  processRestricted: boolean;
+  envSanitized: boolean;
+  networkRestricted: boolean;
+}
+
 export interface SandboxConfig {
-  isolationVerified: boolean;
+  isolation?: SandboxIsolationCapabilities;
   approvedTestRoot?: string;
   timeoutMs?: number;
   existingTestFiles?: string[];
@@ -29,6 +37,7 @@ export interface TestRunOutcome {
   importError?: boolean;
   processCrash?: boolean;
   summary: string;
+  errorMessage?: string;
   durationMs: number;
 }
 
@@ -38,9 +47,11 @@ export interface SandboxInstance {
 }
 
 export interface SandboxRunner {
+  getIsolationCapabilities?: () => Promise<SandboxIsolationCapabilities> | SandboxIsolationCapabilities;
   createSandbox: () => Promise<SandboxInstance>;
   writeCandidateTest: (sandbox: SandboxInstance, relativePath: string, content: string) => Promise<void>;
   writeSourceFile: (sandbox: SandboxInstance, relativePath: string, content: string) => Promise<void>;
+  runProjectBaseline?: (sandbox: SandboxInstance, timeoutMs: number) => Promise<TestRunOutcome>;
   runCandidateTest: (sandbox: SandboxInstance, testPath: string, timeoutMs: number) => Promise<TestRunOutcome>;
   runRegressionSuite: (
     sandbox: SandboxInstance,
@@ -51,17 +62,34 @@ export interface SandboxRunner {
   cleanup: (sandbox: SandboxInstance) => Promise<void>;
 }
 
+export interface ExpectedMutantReference {
+  mutantId: string;
+  file: string;
+  line: number;
+}
+
+export interface MutantLocationPatch {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+  replacement: string;
+}
+
 export interface VerificationInput {
   candidateId: string;
   candidate: CandidateTest;
+  expectedMutant?: ExpectedMutantReference;
   originalSource: string;
   mutatedSource?: string;
+  mutantPatch?: MutantLocationPatch;
   targetTestFile?: string;
   sandboxConfig: SandboxConfig;
 }
 
 export interface VerifierDeps {
   sandboxRunner?: SandboxRunner;
+  sensitiveValues?: string[];
   now?: () => number;
 }
 
@@ -71,6 +99,7 @@ export interface VerificationEvidence {
   candidateTestPath: string;
   status: VerificationStatus;
   failureClassification: FailureClassification;
+  existingProjectBaseline: TestRunOutcome | null;
   baselineResult: TestRunOutcome | null;
   mutantResult: TestRunOutcome | null;
   regressionResult: (TestRunOutcome & { scope: 'targeted' | 'full' }) | null;
@@ -81,6 +110,7 @@ export interface VerificationEvidence {
     cleanedUp: boolean;
   };
   warnings: string[];
+  summary?: string;
   errorMessage?: string;
 }
 
@@ -91,6 +121,83 @@ export interface AggregatedVerificationResult {
   needsYou: number;
   blocked: number;
   results: VerificationEvidence[];
+}
+
+export function redactSecrets(text: string, explicitSecrets: string[] = []): string {
+  let redacted = text;
+
+  for (const secret of explicitSecrets) {
+    if (secret && secret.length > 0) {
+      redacted = redacted.split(secret).join('[REDACTED]');
+    }
+  }
+
+  redacted = redacted.replace(/(Authorization\s*:\s*Bearer\s+)[^\s"']+/gi, '$1[REDACTED]');
+  redacted = redacted.replace(/\b(Bearer\s+)[A-Za-z0-9._\-+=]{8,}/gi, '$1[REDACTED]');
+  redacted = redacted.replace(/\b(squ|ghp|gho|ghu|ghs|ghr|sk|AIza)[A-Za-z0-9_\-]{6,}\b/g, '[REDACTED]');
+  redacted = redacted.replace(
+    /\b((?:SONAR_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|API_KEY|SECRET_KEY)\s*=\s*)[^\s"']+/gi,
+    '$1[REDACTED]'
+  );
+
+  return redacted;
+}
+
+function redactOutcome<T extends TestRunOutcome>(
+  outcome: T,
+  explicitSecrets: string[]
+): T {
+  return {
+    ...outcome,
+    summary: redactSecrets(outcome.summary, explicitSecrets),
+    ...(outcome.errorMessage !== undefined
+      ? { errorMessage: redactSecrets(outcome.errorMessage, explicitSecrets) }
+      : {}),
+  };
+}
+
+export function reconstructMutatedSource(
+  originalSource: string,
+  patch: MutantLocationPatch
+): string | null {
+  if (
+    !originalSource ||
+    patch.startLine < 1 ||
+    patch.endLine < patch.startLine ||
+    patch.startColumn < 1 ||
+    patch.endColumn < 1
+  ) {
+    return null;
+  }
+
+  const lines = originalSource.split('\n');
+  if (patch.endLine > lines.length) {
+    return null;
+  }
+
+  const startLineText = lines[patch.startLine - 1];
+  const endLineText = lines[patch.endLine - 1];
+  if (startLineText === undefined || endLineText === undefined) {
+    return null;
+  }
+
+  if (
+    patch.startColumn - 1 > startLineText.length ||
+    patch.endColumn - 1 > endLineText.length
+  ) {
+    return null;
+  }
+
+  const prefix = startLineText.slice(0, patch.startColumn - 1);
+  const suffix = endLineText.slice(patch.endColumn - 1);
+  const replacedLines = [
+    ...lines.slice(0, patch.startLine - 1),
+    `${prefix}${patch.replacement}${suffix}`,
+    ...lines.slice(patch.endLine),
+  ];
+
+  const reconstructed = replacedLines.join('\n');
+  return reconstructed === originalSource ? null : reconstructed;
 }
 
 function isSafeRelativePath(candidatePath: string, approvedTestRoot?: string): boolean {
@@ -114,9 +221,22 @@ function isSafeRelativePath(candidatePath: string, approvedTestRoot?: string): b
 }
 
 function validateVerificationInput(input: VerificationInput): string | null {
-  const { candidate, originalSource, sandboxConfig } = input;
+  const { candidate, expectedMutant, originalSource, sandboxConfig } = input;
   if (!candidate.mutantId || candidate.mutantId.trim().length === 0) {
     return 'Missing mutant identifier on candidate';
+  }
+  if (expectedMutant) {
+    if (candidate.mutantId !== expectedMutant.mutantId) {
+      return `Candidate mutantId (${candidate.mutantId}) does not match expected mutant (${expectedMutant.mutantId})`;
+    }
+    if (
+      candidate.sourceFile.replace(/\\/g, '/') !== expectedMutant.file.replace(/\\/g, '/')
+    ) {
+      return `Candidate sourceFile (${candidate.sourceFile}) does not match expected file (${expectedMutant.file})`;
+    }
+    if (candidate.sourceLine !== expectedMutant.line) {
+      return `Candidate sourceLine (${candidate.sourceLine}) does not match expected line (${expectedMutant.line})`;
+    }
   }
   if (!candidate.code || candidate.code.trim().length === 0) {
     return 'Missing candidate test code';
@@ -137,6 +257,16 @@ function validateVerificationInput(input: VerificationInput): string | null {
   return null;
 }
 
+function isSandboxSecure(caps?: SandboxIsolationCapabilities): boolean {
+  return Boolean(
+    caps &&
+      caps.filesystemBounded &&
+      caps.processRestricted &&
+      caps.envSanitized &&
+      caps.networkRestricted
+  );
+}
+
 export async function runOriginalBaseline(
   sandbox: SandboxInstance,
   input: VerificationInput,
@@ -152,11 +282,12 @@ export async function runOriginalBaseline(
 export async function runMutantVerification(
   sandbox: SandboxInstance,
   input: VerificationInput,
-  runner: SandboxRunner
+  runner: SandboxRunner,
+  resolvedMutatedSource: string
 ): Promise<TestRunOutcome> {
   const testPath = input.targetTestFile ?? input.candidate.testFilePath!;
   const timeoutMs = input.sandboxConfig.timeoutMs ?? 30_000;
-  await runner.writeSourceFile(sandbox, input.candidate.sourceFile, input.mutatedSource!);
+  await runner.writeSourceFile(sandbox, input.candidate.sourceFile, resolvedMutatedSource);
   return runner.runCandidateTest(sandbox, testPath, timeoutMs);
 }
 
@@ -230,6 +361,7 @@ export async function verifyCandidateTest(
   deps: VerifierDeps = {}
 ): Promise<VerificationEvidence> {
   const now = deps.now ?? Date.now;
+  const secrets = deps.sensitiveValues ?? [];
   const startedAt = now();
   const targetPath = input.targetTestFile ?? input.candidate.testFilePath ?? '';
   const warnings: string[] = [];
@@ -242,57 +374,118 @@ export async function verifyCandidateTest(
       candidateTestPath: targetPath,
       status: 'REJECTED',
       failureClassification: 'REJECTED_INVALID_CANDIDATE',
+      existingProjectBaseline: null,
       baselineResult: null,
       mutantResult: null,
       regressionResult: null,
       durationMs: now() - startedAt,
       sandboxIntegrity: { productionModified: false, existingTestsOverwritten: false, cleanedUp: true },
       warnings,
-      errorMessage: validationError,
+      errorMessage: redactSecrets(validationError, secrets),
     };
   }
 
-  if (!input.sandboxConfig.isolationVerified || !deps.sandboxRunner) {
+  const runner = deps.sandboxRunner;
+  if (!runner) {
     return {
       candidateId: input.candidateId,
       mutantId: input.candidate.mutantId,
       candidateTestPath: targetPath,
       status: 'BLOCKED',
       failureClassification: 'BLOCKED_SANDBOX_UNAVAILABLE',
+      existingProjectBaseline: null,
       baselineResult: null,
       mutantResult: null,
       regressionResult: null,
       durationMs: now() - startedAt,
       sandboxIntegrity: { productionModified: false, existingTestsOverwritten: false, cleanedUp: true },
       warnings,
-      errorMessage: 'Isolated sandbox is unavailable or not verified',
+      errorMessage: 'Isolated sandbox runner is unavailable',
     };
   }
 
-  if (!input.mutatedSource || input.mutatedSource === input.originalSource) {
+  const caps = runner.getIsolationCapabilities
+    ? await runner.getIsolationCapabilities()
+    : input.sandboxConfig.isolation;
+
+  if (!isSandboxSecure(caps)) {
+    return {
+      candidateId: input.candidateId,
+      mutantId: input.candidate.mutantId,
+      candidateTestPath: targetPath,
+      status: 'BLOCKED',
+      failureClassification: 'BLOCKED_SANDBOX_UNAVAILABLE',
+      existingProjectBaseline: null,
+      baselineResult: null,
+      mutantResult: null,
+      regressionResult: null,
+      durationMs: now() - startedAt,
+      sandboxIntegrity: { productionModified: false, existingTestsOverwritten: false, cleanedUp: true },
+      warnings,
+      errorMessage: 'Sandbox isolation requirements (filesystem, process, env, network) are not satisfied',
+    };
+  }
+
+  let resolvedMutatedSource: string | null = null;
+  if (input.mutatedSource && input.mutatedSource !== input.originalSource) {
+    resolvedMutatedSource = input.mutatedSource;
+  } else if (input.mutantPatch) {
+    resolvedMutatedSource = reconstructMutatedSource(input.originalSource, input.mutantPatch);
+  }
+
+  if (!resolvedMutatedSource) {
     return {
       candidateId: input.candidateId,
       mutantId: input.candidate.mutantId,
       candidateTestPath: targetPath,
       status: 'NEEDS_YOU',
       failureClassification: 'NEEDS_YOU_MUTANT_NOT_REPRODUCIBLE',
+      existingProjectBaseline: null,
       baselineResult: null,
       mutantResult: null,
       regressionResult: null,
       durationMs: now() - startedAt,
       sandboxIntegrity: { productionModified: false, existingTestsOverwritten: false, cleanedUp: true },
       warnings,
-      errorMessage: 'Mutant cannot be reproduced: missing or identical mutated source',
+      errorMessage: 'Mutant cannot be reproduced: missing or invalid mutated source/patch',
     };
   }
 
-  const runner = deps.sandboxRunner;
   let sandbox: SandboxInstance | null = null;
-  let cleanedUp = false;
-
   try {
     sandbox = await runner.createSandbox();
-    const baselineResult = await runOriginalBaseline(sandbox, input, runner);
+    const timeoutMs = input.sandboxConfig.timeoutMs ?? 30_000;
+
+    let existingProjectBaseline: TestRunOutcome | null = null;
+    if (runner.runProjectBaseline) {
+      await runner.writeSourceFile(sandbox, input.candidate.sourceFile, input.originalSource);
+      const rawProjectBaseline = await runner.runProjectBaseline(sandbox, timeoutMs);
+      existingProjectBaseline = redactOutcome(rawProjectBaseline, secrets);
+      if (!existingProjectBaseline.passed) {
+        const integrity = await runner.checkIntegrity(sandbox);
+        return {
+          candidateId: input.candidateId,
+          mutantId: input.candidate.mutantId,
+          candidateTestPath: targetPath,
+          status: 'NEEDS_YOU',
+          failureClassification: 'NEEDS_YOU_PROJECT_BASELINE_FAILURE',
+          existingProjectBaseline,
+          baselineResult: null,
+          mutantResult: null,
+          regressionResult: null,
+          durationMs: now() - startedAt,
+          sandboxIntegrity: { ...integrity, cleanedUp: false },
+          warnings,
+          errorMessage: redactSecrets(
+            `Existing project baseline failed before candidate introduction: ${existingProjectBaseline.summary}`,
+            secrets
+          ),
+        };
+      }
+    }
+
+    const rawBaseline = await runOriginalBaseline(sandbox, input, runner);
+    const baselineResult = redactOutcome(rawBaseline, secrets);
 
     if (!baselineResult.passed) {
       const integrity = await runner.checkIntegrity(sandbox);
@@ -302,18 +495,25 @@ export async function verifyCandidateTest(
         candidateTestPath: targetPath,
         status: 'REJECTED',
         failureClassification: 'REJECTED_BASELINE_FAILURE',
+        existingProjectBaseline,
         baselineResult,
         mutantResult: null,
         regressionResult: null,
         durationMs: now() - startedAt,
         sandboxIntegrity: { ...integrity, cleanedUp: false },
         warnings,
-        errorMessage: `Candidate failed against original source: ${baselineResult.summary}`,
+        errorMessage: redactSecrets(
+          `Candidate failed against original source: ${baselineResult.summary}`,
+          secrets
+        ),
       };
     }
 
-    const mutantResult = await runMutantVerification(sandbox, input, runner);
-    const regressionResult = await runRegressionSuite(sandbox, input, runner);
+    const rawMutant = await runMutantVerification(sandbox, input, runner, resolvedMutatedSource);
+    const mutantResult = redactOutcome(rawMutant, secrets);
+
+    const rawRegression = await runRegressionSuite(sandbox, input, runner);
+    const regressionResult = redactOutcome(rawRegression, secrets);
     const integrity = await runner.checkIntegrity(sandbox);
 
     if (regressionResult.scope === 'targeted') {
@@ -333,13 +533,20 @@ export async function verifyCandidateTest(
       candidateTestPath: targetPath,
       status: evaluation.status,
       failureClassification: evaluation.classification,
+      existingProjectBaseline,
       baselineResult,
       mutantResult,
       regressionResult,
       durationMs: now() - startedAt,
       sandboxIntegrity: { ...integrity, cleanedUp: false },
       warnings,
-      ...(evaluation.errorMessage ? { errorMessage: evaluation.errorMessage } : {}),
+      summary: redactSecrets(
+        `Verification ${evaluation.status} for mutant ${input.candidate.mutantId}`,
+        secrets
+      ),
+      ...(evaluation.errorMessage
+        ? { errorMessage: redactSecrets(evaluation.errorMessage, secrets) }
+        : {}),
     };
   } catch (err) {
     return {
@@ -348,20 +555,22 @@ export async function verifyCandidateTest(
       candidateTestPath: targetPath,
       status: 'BLOCKED',
       failureClassification: 'BLOCKED_SANDBOX_UNAVAILABLE',
+      existingProjectBaseline: null,
       baselineResult: null,
       mutantResult: null,
       regressionResult: null,
       durationMs: now() - startedAt,
       sandboxIntegrity: { productionModified: false, existingTestsOverwritten: false, cleanedUp: false },
       warnings,
-      errorMessage: `Sandbox execution error: ${err instanceof Error ? err.message : String(err)}`,
+      errorMessage: redactSecrets(
+        `Sandbox execution error: ${err instanceof Error ? err.message : String(err)}`,
+        secrets
+      ),
     };
   } finally {
     if (sandbox) {
       await runner.cleanup(sandbox).catch(() => undefined);
-      cleanedUp = true;
     }
-    void cleanedUp;
   }
 }
 
