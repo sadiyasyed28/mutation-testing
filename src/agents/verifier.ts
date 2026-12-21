@@ -1,4 +1,5 @@
 import path from 'node:path';
+import type { Survivor } from '../adapters/stryker.js';
 import type { CandidateTest } from './test-writer.js';
 
 export type VerificationStatus = 'ACCEPTED' | 'REJECTED' | 'NEEDS_YOU' | 'BLOCKED';
@@ -153,6 +154,19 @@ function redactOutcome<T extends TestRunOutcome>(
     ...(outcome.errorMessage !== undefined
       ? { errorMessage: redactSecrets(outcome.errorMessage, explicitSecrets) }
       : {}),
+  };
+}
+
+export function buildMutantPatchFromSurvivor(survivor: Survivor): MutantLocationPatch | null {
+  if (!survivor.location || typeof survivor.replacement !== 'string') {
+    return null;
+  }
+  return {
+    startLine: survivor.location.start.line,
+    startColumn: survivor.location.start.column,
+    endLine: survivor.location.end.line,
+    endColumn: survivor.location.end.column,
+    replacement: survivor.replacement,
   };
 }
 

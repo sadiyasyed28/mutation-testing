@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CandidateTest } from '../src/agents/test-writer.js';
 import {
   aggregateVerificationResults,
+  buildMutantPatchFromSurvivor,
   reconstructMutatedSource,
   redactSecrets,
   verifyCandidateTest,
@@ -9,6 +10,7 @@ import {
   type SandboxRunner,
   type VerificationInput,
 } from '../src/agents/verifier.js';
+import type { Survivor } from '../src/adapters/stryker.js';
 
 const fullIsolation: SandboxIsolationCapabilities = {
   filesystemBounded: true,
@@ -425,5 +427,64 @@ describe('Verifier Agent', () => {
     );
     expect(res.status).toBe('NEEDS_YOU');
     expect(res.failureClassification).toBe('NEEDS_YOU_MUTANT_NOT_REPRODUCIBLE');
+  });
+
+  it('26. performs exact Stryker-to-Verifier handoff using fixtures/pricing discount.ts', async () => {
+    const originalSource = [
+      'export function calculateDiscount(price: number, percentage: number): number {',
+      '  if (price < 0 || percentage < 0) {',
+      "    throw new Error('Price and percentage must be non-negative');",
+      '  }',
+      '  if (percentage > 100) {',
+      '    return 0;',
+      '  }',
+      '  return price - (price * percentage) / 100;',
+      '}',
+    ].join('\n');
+
+    const survivor: Survivor = {
+      id: 'pricing-m1',
+      file: 'src/discount.ts',
+      line: 2,
+      mutator: 'EqualityOperator',
+      status: 'Survived',
+      replacement: '<=',
+      location: {
+        start: { line: 2, column: 13 },
+        end: { line: 2, column: 14 },
+      },
+    };
+
+    const patch = buildMutantPatchFromSurvivor(survivor);
+    expect(patch).not.toBeNull();
+
+    const reconstructed = reconstructMutatedSource(originalSource, patch!);
+    expect(reconstructed).toContain('if (price <= 0 || percentage < 0)');
+
+    const runner = makeRunner({
+      runProjectBaseline: vi.fn().mockResolvedValue({
+        passed: true,
+        exitCode: 0,
+        summary: '3 existing tests passed',
+        durationMs: 10,
+      }),
+    });
+
+    const res = await verifyCandidateTest(
+      makeInput({
+        candidate: makeCandidate({ mutantId: 'pricing-m1', sourceFile: 'src/discount.ts', sourceLine: 2 }),
+        expectedMutant: { mutantId: 'pricing-m1', file: 'src/discount.ts', line: 2 },
+        originalSource,
+        mutatedSource: undefined,
+        mutantPatch: patch!,
+      }),
+      { sandboxRunner: runner }
+    );
+
+    expect(res.status).toBe('ACCEPTED');
+    expect(res.existingProjectBaseline?.passed).toBe(true);
+    expect(res.baselineResult?.passed).toBe(true);
+    expect(res.mutantResult?.passed).toBe(false);
+    expect(res.regressionResult?.passed).toBe(true);
   });
 });

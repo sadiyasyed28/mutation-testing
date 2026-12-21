@@ -5,12 +5,19 @@ import path from 'node:path';
 
 export type ExecutionStatus = 'COMPLETED' | 'PARTIAL' | 'TIMED_OUT' | 'FAILED';
 
+export interface SurvivorLocation {
+  start: { line: number; column: number };
+  end: { line: number; column: number };
+}
+
 export interface Survivor {
   id: string;
   file: string;
   line: number;
   mutator: string;
   status: string;
+  replacement?: string;
+  location?: SurvivorLocation;
 }
 
 export interface MutationResult {
@@ -34,6 +41,11 @@ export interface MutationResult {
 interface StrykerMutantLocation {
   start?: {
     line?: number;
+    column?: number;
+  };
+  end?: {
+    line?: number;
+    column?: number;
   };
 }
 
@@ -41,6 +53,7 @@ interface StrykerMutant {
   id?: string;
   mutatorName?: string;
   status?: string;
+  replacement?: string;
   location?: StrykerMutantLocation;
 }
 
@@ -154,12 +167,28 @@ export function parseMutationReport(rawJson: string): MutationResult {
       } else if (normalized === 'survived') {
         survived += 1;
         validMutants += 1;
+        const loc = mutant.location;
+        const hasFullLoc =
+          loc?.start?.line !== undefined &&
+          loc?.start?.column !== undefined &&
+          loc?.end?.line !== undefined &&
+          loc?.end?.column !== undefined;
+
         survivors.push({
           id: mutant.id ?? `${file}:${mutant.location?.start?.line ?? 0}:${mutant.mutatorName ?? 'unknown'}`,
           file,
           line: mutant.location?.start?.line ?? 0,
           mutator: mutant.mutatorName ?? 'unknown',
           status,
+          ...(typeof mutant.replacement === 'string' ? { replacement: mutant.replacement } : {}),
+          ...(hasFullLoc
+            ? {
+                location: {
+                  start: { line: loc!.start!.line!, column: loc!.start!.column! },
+                  end: { line: loc!.end!.line!, column: loc!.end!.column! },
+                },
+              }
+            : {}),
         });
       } else if (normalized === 'nocoverage') {
         noCoverage += 1;
