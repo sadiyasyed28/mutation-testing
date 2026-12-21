@@ -208,13 +208,15 @@ export function parseTirionResult(
 
   const record = parsed as Record<string, unknown>;
   const code =
-    typeof record.code === 'string'
-      ? record.code
-      : typeof record.result === 'string'
-        ? record.result
-        : typeof record.output === 'string'
-          ? record.output
-          : '';
+    typeof record.final_text === 'string'
+      ? record.final_text
+      : typeof record.code === 'string'
+        ? record.code
+        : typeof record.result === 'string'
+          ? record.result
+          : typeof record.output === 'string'
+            ? record.output
+            : '';
 
   if (code.trim().length === 0) {
     return { candidate: null, error: 'Tirion result-json did not contain test code' };
