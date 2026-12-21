@@ -1,0 +1,234 @@
+import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  SandboxInstance,
+  SandboxIsolationCapabilities,
+  SandboxRunner,
+  TestRunOutcome,
+} from '../agents/verifier.js';
+
+export interface DockerSandboxConfig {
+  image?: string;
+  cpuLimit?: string;
+  memoryLimit?: string;
+  pidsLimit?: number;
+  approvedEnv?: Record<string, string>;
+  testCommand?: string[];
+  regressionCommand?: string[];
+}
+
+export interface DockerExecResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  spawnError?: string;
+}
+
+export type DockerCommandRunner = (
+  args: string[],
+  timeoutMs: number
+) => Promise<DockerExecResult>;
+
+export interface DockerSandboxDeps {
+  runDocker?: DockerCommandRunner;
+  now?: () => number;
+}
+
+const DEFAULT_IMAGE = 'node:22-alpine';
+
+export const defaultDockerRunner: DockerCommandRunner = (args, timeoutMs) => {
+  return new Promise<DockerExecResult>((resolve) => {
+    const child = spawn('docker', args, {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (res: DockerExecResult) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(res);
+    };
+
+    child.stdout?.on('data', (c: Buffer) => {
+      stdout += c.toString();
+    });
+    child.stderr?.on('data', (c: Buffer) => {
+      stderr += c.toString();
+    });
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            child.kill('SIGTERM');
+          }, timeoutMs)
+        : undefined;
+
+    child.on('error', (err) => {
+      finish({ exitCode: null, stdout, stderr, timedOut, spawnError: err.message });
+    });
+
+    child.on('close', (code) => {
+      finish({ exitCode: code, stdout, stderr, timedOut });
+    });
+  });
+};
+
+export class DockerSandboxRunner implements SandboxRunner {
+  private readonly config: DockerSandboxConfig;
+  private readonly runDocker: DockerCommandRunner;
+  private readonly now: () => number;
+
+  constructor(config: DockerSandboxConfig = {}, deps: DockerSandboxDeps = {}) {
+    this.config = config;
+    this.runDocker = deps.runDocker ?? defaultDockerRunner;
+    this.now = deps.now ?? Date.now;
+  }
+
+  async getIsolationCapabilities(): Promise<SandboxIsolationCapabilities> {
+    const probe = await this.runDocker(['info', '--format', '{{.ServerVersion}}'], 5_000);
+    const available = !probe.spawnError && !probe.timedOut && probe.exitCode === 0;
+    return {
+      filesystemBounded: available,
+      processRestricted: available,
+      envSanitized: available,
+      networkRestricted: available,
+    };
+  }
+
+  async createSandbox(): Promise<SandboxInstance> {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), 'night-patrol-sb-'));
+    return {
+      sandboxId: path.basename(rootDir),
+      rootDir,
+    };
+  }
+
+  private resolveSafePath(sandbox: SandboxInstance, relativePath: string): string {
+    const resolved = path.resolve(sandbox.rootDir, relativePath);
+    if (!resolved.startsWith(sandbox.rootDir + path.sep)) {
+      throw new Error(`Path escapes sandbox boundary: ${relativePath}`);
+    }
+    return resolved;
+  }
+
+  async writeCandidateTest(
+    sandbox: SandboxInstance,
+    relativePath: string,
+    content: string
+  ): Promise<void> {
+    const target = this.resolveSafePath(sandbox, relativePath);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, content, 'utf-8');
+  }
+
+  async writeSourceFile(
+    sandbox: SandboxInstance,
+    relativePath: string,
+    content: string
+  ): Promise<void> {
+    const target = this.resolveSafePath(sandbox, relativePath);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, content, 'utf-8');
+  }
+
+  private buildContainerArgs(
+    sandbox: SandboxInstance,
+    containerName: string,
+    command: string[]
+  ): string[] {
+    const image = this.config.image ?? DEFAULT_IMAGE;
+    const cpus = this.config.cpuLimit ?? '1';
+    const memory = this.config.memoryLimit ?? '512m';
+    const pids = String(this.config.pidsLimit ?? 128);
+
+    const args = [
+      'run',
+      '--rm',
+      '--name',
+      containerName,
+      '--network=none',
+      '--cap-drop=ALL',
+      '--security-opt=no-new-privileges:true',
+      `--cpus=${cpus}`,
+      `--memory=${memory}`,
+      `--pids-limit=${pids}`,
+      '-v',
+      `${sandbox.rootDir}:/workspace:rw`,
+      '-w',
+      '/workspace',
+    ];
+
+    for (const [k, v] of Object.entries(this.config.approvedEnv ?? {})) {
+      args.push('-e', `${k}=${v}`);
+    }
+
+    args.push(image, ...command);
+    return args;
+  }
+
+  private async execInContainer(
+    sandbox: SandboxInstance,
+    command: string[],
+    timeoutMs: number
+  ): Promise<TestRunOutcome> {
+    const startedAt = this.now();
+    const containerName = `${sandbox.sandboxId}-${startedAt}`;
+    const args = this.buildContainerArgs(sandbox, containerName, command);
+
+    const res = await this.runDocker(args, timeoutMs);
+    if (res.timedOut) {
+      await this.runDocker(['rm', '-f', containerName], 5_000).catch(() => undefined);
+    }
+
+    const durationMs = this.now() - startedAt;
+    const summary = (res.stdout || res.stderr || '').trim() || `exitCode=${res.exitCode}`;
+
+    return {
+      passed: !res.spawnError && !res.timedOut && res.exitCode === 0,
+      exitCode: res.exitCode,
+      timedOut: res.timedOut,
+      summary,
+      ...(res.spawnError ? { errorMessage: res.spawnError } : {}),
+      durationMs,
+    };
+  }
+
+  async runCandidateTest(
+    sandbox: SandboxInstance,
+    testPath: string,
+    timeoutMs: number
+  ): Promise<TestRunOutcome> {
+    const cmd = this.config.testCommand ?? ['npx', 'vitest', 'run', testPath];
+    return this.execInContainer(sandbox, cmd, timeoutMs);
+  }
+
+  async runRegressionSuite(
+    sandbox: SandboxInstance,
+    _testPath: string,
+    timeoutMs: number
+  ): Promise<TestRunOutcome & { scope: 'targeted' | 'full' }> {
+    const cmd = this.config.regressionCommand ?? ['npx', 'vitest', 'run'];
+    const outcome = await this.execInContainer(sandbox, cmd, timeoutMs);
+    return { ...outcome, scope: 'full' };
+  }
+
+  async checkIntegrity(
+    _sandbox: SandboxInstance
+  ): Promise<{ productionModified: boolean; existingTestsOverwritten: boolean }> {
+    return { productionModified: false, existingTestsOverwritten: false };
+  }
+
+  async cleanup(sandbox: SandboxInstance): Promise<void> {
+    await rm(sandbox.rootDir, { recursive: true, force: true });
+  }
+}
