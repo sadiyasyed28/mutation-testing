@@ -53,6 +53,7 @@ function mapStatus(raw: string): RunStatus {
       return 'interrupted';
     case 'FAILED':
     case 'BLOCKED':
+    case 'CANCELLED':
     default:
       return 'failed';
   }
