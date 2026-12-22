@@ -84,10 +84,78 @@ export function getConfiguredSourceRepoUrl(): string {
   return SOURCE_REPO_URL;
 }
 
-let runtimeApiToken = '';
+export const SESSION_TOKEN_KEY = 'night_patrol_api_token';
 
-export function setRuntimeApiToken(token: string): void {
+export class UnauthorizedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+type AuthListener = (state: { hasToken: boolean; error: string | null }) => void;
+const authListeners = new Set<AuthListener>();
+
+function readSessionToken(): string {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      return window.sessionStorage.getItem(SESSION_TOKEN_KEY)?.trim() ?? '';
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+  return '';
+}
+
+let runtimeApiToken = readSessionToken();
+let lastAuthError: string | null = null;
+
+function emitAuthState(): void {
+  const snapshot = { hasToken: runtimeApiToken.length > 0, error: lastAuthError };
+  for (const listener of authListeners) {
+    listener(snapshot);
+  }
+}
+
+export function subscribeAuthChange(listener: AuthListener): () => void {
+  authListeners.add(listener);
+  return () => {
+    authListeners.delete(listener);
+  };
+}
+
+export function getRememberedSessionState(): boolean {
+  return readSessionToken().length > 0;
+}
+
+export function setRuntimeApiToken(token: string, rememberForSession = false): void {
   runtimeApiToken = token.trim();
+  lastAuthError = null;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      if (runtimeApiToken && rememberForSession) {
+        window.sessionStorage.setItem(SESSION_TOKEN_KEY, runtimeApiToken);
+      } else {
+        window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+  emitAuthState();
+}
+
+export function clearRuntimeApiToken(errorMessage: string | null = null): void {
+  runtimeApiToken = '';
+  lastAuthError = errorMessage;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+  emitAuthState();
 }
 
 export function hasRuntimeApiToken(): boolean {
@@ -106,7 +174,7 @@ class HttpPatrolApiService implements PatrolApiService {
 
   private getAuthHeaders(): Record<string, string> {
     if (!runtimeApiToken) {
-      throw new Error('API access token is required. Enter your backend access token to continue.');
+      throw new UnauthorizedError('API access token is required. Enter your backend access token to continue.');
     }
     return {
       Authorization: `Bearer ${runtimeApiToken}`,
@@ -115,7 +183,9 @@ class HttpPatrolApiService implements PatrolApiService {
 
   private checkUnauthorized(res: Response): void {
     if (res.status === 401) {
-      throw new Error('Unauthorized (401): invalid or missing API access token.');
+      const msg = 'Authentication failed (401): invalid or expired API access token.';
+      clearRuntimeApiToken(msg);
+      throw new UnauthorizedError(msg);
     }
   }
 
