@@ -25,26 +25,26 @@ interface NewPatrolPageProps {
 export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
   const { theme, toggleTheme } = useTheme();
 
-  const [sourceRepositoryUrl, setSourceRepositoryUrl] = useState(getConfiguredSourceRepoUrl);
+  const [sourceRepositoryUrl] = useState(getConfiguredSourceRepoUrl);
   const [repositoryUrl, setRepositoryUrl] = useState('');
   const [urlTouched, setUrlTouched] = useState(false);
 
-  const [branch, setBranch] = useState('');
-  const [branches, setBranches] = useState<string[]>([]);
-  const [isLoadingBranches, setIsLoadingBranches] = useState(false);
+  const [branch, setBranch] = useState('main');
+  const [branches] = useState<string[]>(['main']);
+  const [isLoadingBranches] = useState(false);
 
   const [executionBudget, setExecutionBudget] = useState<ExecutionBudgetValue>('8h');
-  const [advancedDefaults, setAdvancedDefaults] = useState<AdvancedPatrolConfig>({});
+  const [advancedDefaults] = useState<AdvancedPatrolConfig>({});
   const [advancedConfig, setAdvancedConfig] = useState<AdvancedPatrolConfig>({});
 
   const [validationPhase, setValidationPhase] = useState<ValidationPhase>('idle');
-  const [validationStages, setValidationStages] = useState<ValidationStage[]>(
-    INITIAL_VALIDATION_STAGES,
-  );
+  const [validationStages] = useState<ValidationStage[]>(INITIAL_VALIDATION_STAGES);
   const [validationError, setValidationError] = useState<string | undefined>(undefined);
   const [isStarting, setIsStarting] = useState(false);
 
   const [previousRuns, setPreviousRuns] = useState<PatrolRun[]>([]);
+  const [runsError, setRunsError] = useState<string | undefined>(undefined);
+  const [isLoadingRuns, setIsLoadingRuns] = useState(true);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -58,25 +58,13 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
     return parsedUrl.isValid ? undefined : parsedUrl.error;
   }, [urlTouched, repositoryUrl, parsedUrl]);
 
-  const canSubmit = parsedUrl.isValid && validationPhase === 'idle';
+  const canSubmit = parsedUrl.isValid && !isStarting && validationPhase !== 'validating';
 
-  // Load backend defaults and previous runs on mount
+  // Load previous runs directly from GET /api/patrol/runs on mount
   useEffect(() => {
     const controller = new AbortController();
-
-    patrolApi
-      .getDefaults()
-      .then((defaults) => {
-        if (controller.signal.aborted) return;
-        setExecutionBudget(defaults.executionBudget);
-        setAdvancedDefaults(defaults.advanced);
-        if (defaults.sourceRepositoryUrl) {
-          setSourceRepositoryUrl(defaults.sourceRepositoryUrl);
-        }
-      })
-      .catch(() => {
-        // Keep safe empty defaults when backend is not connected
-      });
+    setIsLoadingRuns(true);
+    setRunsError(undefined);
 
     patrolApi
       .getPreviousRuns(controller.signal)
@@ -84,146 +72,36 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
         if (controller.signal.aborted) return;
         setPreviousRuns(runs);
       })
-      .catch(() => {
+      .catch((err) => {
         if (controller.signal.aborted) return;
         setPreviousRuns([]);
+        setRunsError(err instanceof Error ? err.message : 'Failed to load previous runs.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoadingRuns(false);
+        }
       });
 
     return () => controller.abort();
   }, []);
 
-  // Fetch repository metadata & branches when a valid URL is entered
-  useEffect(() => {
-    if (!parsedUrl.isValid) {
-      setBranches([]);
-      setBranch('');
-      return;
-    }
-
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      setIsLoadingBranches(true);
-      patrolApi
-        .fetchRepositoryMetadata(parsedUrl.normalizedUrl, controller.signal)
-        .then((meta) => {
-          if (controller.signal.aborted) return;
-          setBranches(meta.branches);
-          setBranch(meta.defaultBranch);
-        })
-        .catch(() => {
-          if (controller.signal.aborted) return;
-          setBranches([]);
-          setBranch('');
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) {
-            setIsLoadingBranches(false);
-          }
-        });
-    }, 350);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [parsedUrl.isValid, parsedUrl.normalizedUrl]);
-
   const buildPayload = useCallback((): PatrolConfigPayload => {
     return {
       repositoryUrl: parsedUrl.normalizedUrl,
-      branch,
+      branch: branch.trim() || 'main',
       executionBudget,
-      advanced: Object.keys(advancedConfig).length > 0 ? advancedConfig : undefined,
     };
-  }, [parsedUrl.normalizedUrl, branch, executionBudget, advancedConfig]);
+  }, [parsedUrl.normalizedUrl, branch, executionBudget]);
 
-  const runValidation = useCallback(async () => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setValidationStages(
-      INITIAL_VALIDATION_STAGES.map((stage, index) => ({
-        ...stage,
-        status: index === 0 ? 'active' : 'pending',
-      })),
-    );
-    setValidationError(undefined);
-    setValidationPhase('validating');
-
-    try {
-      const result = await patrolApi.validateRepository(
-        buildPayload(),
-        (event) => {
-          setValidationStages((prev) =>
-            prev.map((stage) =>
-              stage.id === event.stageId
-                ? {
-                    ...stage,
-                    status: event.status,
-                    errorMessage: event.errorMessage,
-                    detail: event.detail,
-                  }
-                : stage,
-            ),
-          );
-        },
-        controller.signal,
-      );
-
-      if (controller.signal.aborted) return;
-
-      if (result.ready) {
-        setValidationPhase('ready');
-      } else {
-        const message = result.error ?? 'Repository validation failed.';
-        setValidationError(message);
-        setValidationStages((prev) => {
-          const hasError = prev.some((s) => s.status === 'error');
-          if (hasError) return prev;
-          return prev.map((stage, index) =>
-            index === 0 ? { ...stage, status: 'error', errorMessage: message } : stage,
-          );
-        });
-        setValidationPhase('failed');
-      }
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      const message =
-        err instanceof Error ? err.message : 'Unable to reach the validation service.';
-      setValidationError(message);
-      setValidationStages((prev) =>
-        prev.map((stage) =>
-          stage.status === 'active'
-            ? { ...stage, status: 'error', errorMessage: message }
-            : stage,
-        ),
-      );
-      setValidationPhase('failed');
-    }
-  }, [buildPayload]);
-
-  const handleSubmit = (event: FormEvent) => {
-    event.preventDefault();
-    setUrlTouched(true);
-    if (!parsedUrl.isValid) return;
-    setRepositoryUrl(parsedUrl.normalizedUrl);
-    void runValidation();
-  };
-
-  const handleBackToConfig = () => {
-    abortRef.current?.abort();
-    setValidationPhase('idle');
-    setValidationError(undefined);
-  };
-
-  const handleStartPatrol = async () => {
+  const handleStartPatrol = useCallback(async () => {
+    if (isStarting || !parsedUrl.isValid) return;
     setIsStarting(true);
     setValidationError(undefined);
+    setValidationPhase('validating');
     try {
-      const payload = buildPayload();
-      await patrolApi.prepareRepository(payload);
-      const created = await patrolApi.startRun(payload);
+      const created = await patrolApi.startRun(buildPayload());
+      setValidationPhase('ready');
       if (onNavigateToReport) {
         onNavigateToReport(created.reportRoute, created.runId);
       } else {
@@ -237,6 +115,20 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
     } finally {
       setIsStarting(false);
     }
+  }, [isStarting, parsedUrl.isValid, buildPayload, onNavigateToReport]);
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    setUrlTouched(true);
+    if (!parsedUrl.isValid || isStarting) return;
+    setRepositoryUrl(parsedUrl.normalizedUrl);
+    void handleStartPatrol();
+  };
+
+  const handleBackToConfig = () => {
+    abortRef.current?.abort();
+    setValidationPhase('idle');
+    setValidationError(undefined);
   };
 
   const handleSelectRun = (run: PatrolRun) => {
@@ -294,12 +186,21 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
               onExecutionBudgetChange={setExecutionBudget}
               onAdvancedChange={setAdvancedConfig}
               onSubmit={handleSubmit}
-              onRetryValidation={() => void runValidation()}
+              onRetryValidation={() => void handleStartPatrol()}
               onBackToConfig={handleBackToConfig}
               onStartPatrol={() => void handleStartPatrol()}
             />
 
-            <PreviousRuns runs={previousRuns} onSelectRun={handleSelectRun} />
+            {runsError && (
+              <p className="text-sm text-red-600 dark:text-red-400" role="alert">
+                {runsError}
+              </p>
+            )}
+            {isLoadingRuns ? (
+              <p className="text-sm text-[var(--text-secondary)]">Loading previous runs…</p>
+            ) : (
+              <PreviousRuns runs={previousRuns} onSelectRun={handleSelectRun} />
+            )}
           </div>
         </main>
       </div>

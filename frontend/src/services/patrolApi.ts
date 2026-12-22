@@ -24,7 +24,50 @@ export interface PatrolApiService {
   ): Promise<{ ready: boolean; error?: string }>;
   prepareRepository(payload: PatrolConfigPayload, signal?: AbortSignal): Promise<void>;
   startRun(payload: PatrolConfigPayload, signal?: AbortSignal): Promise<PatrolRunCreatedResponse>;
+  getRunStatus(runId: string, signal?: AbortSignal): Promise<BackendRunStatus>;
+  getRunResult(runId: string, signal?: AbortSignal): Promise<unknown>;
   getPreviousRuns(signal?: AbortSignal): Promise<PatrolRun[]>;
+}
+
+export interface BackendRunSummary {
+  runId: string;
+  moduleId: string;
+  status: string;
+  stage: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BackendRunStatus extends BackendRunSummary {
+  errorMessage?: string;
+}
+
+function mapBackendStatusToPatrolStatus(status: string): PatrolRun['status'] {
+  switch (status) {
+    case 'COMPLETED':
+    case 'PARTIAL':
+      return 'completed';
+    case 'RUNNING':
+      return 'running';
+    case 'INTERRUPTED':
+      return 'interrupted';
+    case 'FAILED':
+    case 'BLOCKED':
+    default:
+      return 'failed';
+  }
+}
+
+function mapSummaryToPatrolRun(summary: BackendRunSummary): PatrolRun {
+  return {
+    id: summary.runId,
+    runNumber: summary.runId.slice(0, 8),
+    repository: summary.moduleId,
+    date: summary.createdAt,
+    runtime: '—',
+    status: mapBackendStatusToPatrolStatus(summary.status),
+    reportPath: `/reports/${encodeURIComponent(summary.runId)}`,
+  };
 }
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ?? '';
@@ -161,28 +204,54 @@ class HttpPatrolApiService implements PatrolApiService {
     signal?: AbortSignal,
   ): Promise<PatrolRunCreatedResponse> {
     const base = this.ensureBaseUrl();
-    const res = await fetch(`${base}/api/runs`, {
+    const res = await fetch(`${base}/api/patrol/runs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       signal,
     });
     if (!res.ok) {
-      const body = await res.json().catch(() => ({ message: 'Failed to start patrol run.' }));
-      throw new Error((body as { message?: string }).message ?? `Failed to start run (${res.status}).`);
+      const body = await res.json().catch(() => ({ error: 'Failed to start patrol run.' }));
+      const msg = (body as { error?: string; message?: string }).error
+        ?? (body as { message?: string }).message
+        ?? `Failed to start run (${res.status}).`;
+      throw new Error(msg);
     }
-    return res.json() as Promise<PatrolRunCreatedResponse>;
+    const data = (await res.json()) as { runId: string; status: string };
+    return { runId: data.runId, reportRoute: `/reports/${encodeURIComponent(data.runId)}` };
+  }
+
+  async getRunStatus(runId: string, signal?: AbortSignal): Promise<BackendRunStatus> {
+    const base = this.ensureBaseUrl();
+    const res = await fetch(`${base}/api/patrol/runs/${encodeURIComponent(runId)}`, { signal });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch run status (${res.status}).`);
+    }
+    return res.json() as Promise<BackendRunStatus>;
+  }
+
+  async getRunResult(runId: string, signal?: AbortSignal): Promise<unknown> {
+    const base = this.ensureBaseUrl();
+    const res = await fetch(`${base}/api/patrol/runs/${encodeURIComponent(runId)}/result`, {
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch run result (${res.status}).`);
+    }
+    return res.json();
   }
 
   async getPreviousRuns(signal?: AbortSignal): Promise<PatrolRun[]> {
-    if (!API_BASE_URL) {
-      return [];
-    }
-    const res = await fetch(`${API_BASE_URL}/api/runs`, { signal });
+    const base = this.ensureBaseUrl();
+    const res = await fetch(`${base}/api/patrol/runs`, { signal });
     if (!res.ok) {
-      return [];
+      throw new Error(`Failed to load previous runs (${res.status}).`);
     }
-    return res.json() as Promise<PatrolRun[]>;
+    const data = (await res.json()) as { runs?: BackendRunSummary[] };
+    if (!Array.isArray(data.runs)) {
+      throw new Error('Malformed previous runs response from backend.');
+    }
+    return data.runs.map(mapSummaryToPatrolRun);
   }
 }
 

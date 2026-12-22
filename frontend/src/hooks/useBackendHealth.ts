@@ -22,7 +22,7 @@ export function useBackendHealth(): BackendConnectionState {
 
     const checkHealth = async () => {
       try {
-        const res = await fetch(`${apiBaseUrl}/api/health`, {
+        const res = await fetch(`${apiBaseUrl}/health`, {
           method: 'GET',
           cache: 'no-store',
         });
