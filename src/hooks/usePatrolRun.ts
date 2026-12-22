@@ -20,14 +20,14 @@ export interface UsePatrolRunState {
 
 const POLL_INTERVAL_MS = 3000;
 
-export function usePatrolRun(runId: string | undefined): UsePatrolRunState {
+export function usePatrolRun(runId: string | undefined, enabled = true): UsePatrolRunState {
   const [status, setStatus] = useState<BackendRunStatus | null>(null);
   const [result, setResult] = useState<unknown | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(Boolean(runId));
+  const [isLoading, setIsLoading] = useState<boolean>(Boolean(runId && enabled));
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!runId) {
+    if (!runId || !enabled) {
       setStatus(null);
       setResult(null);
       setIsLoading(false);
@@ -92,7 +92,7 @@ export function usePatrolRun(runId: string | undefined): UsePatrolRunState {
         window.clearTimeout(timerId);
       }
     };
-  }, [runId]);
+  }, [runId, enabled]);
 
   const isTerminal = status ? TERMINAL_RUN_STATUSES.has(status.status) : false;
 

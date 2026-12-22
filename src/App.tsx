@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
+import { AuthPromptCard } from './components/AuthPromptCard';
 import { ExecutionEvidencePage } from './components/ExecutionEvidencePage';
 import { MorningReportPage } from './components/MorningReportPage';
 import { NewPatrolPage } from './components/NewPatrolPage';
+import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { usePatrolRun } from './hooks/usePatrolRun';
 import { DEV_EXECUTION_EVIDENCE_FIXTURE } from './services/evidenceDevFixtures';
 import { DEV_MORNING_REPORT_FIXTURE } from './services/reportDevFixtures';
@@ -45,7 +47,8 @@ function LiveRunStatusView({
   onNavigateHome: () => void;
   onSwitchView: () => void;
 }) {
-  const { status, result, isLoading, error } = usePatrolRun(runId);
+  const { isAuthenticated } = useAuth();
+  const { status, result, isLoading, error } = usePatrolRun(runId, isAuthenticated);
 
   if (status) {
     if (view === 'evidence') {
@@ -87,11 +90,18 @@ function LiveRunStatusView({
           </button>
         </div>
 
-        {isLoading && (
+        {!isAuthenticated && (
+          <AuthPromptCard
+            title="Authentication required to view this report"
+            description={`Enter your backend PATROL_API_TOKEN to load run ${runId}. No new patrol will be started.`}
+          />
+        )}
+
+        {isAuthenticated && isLoading && (
           <p className="text-sm text-[var(--text-secondary)]">Loading patrol run status…</p>
         )}
 
-        {error && (
+        {isAuthenticated && error && (
           <div
             role="alert"
             className="rounded border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-700 dark:text-red-300"
@@ -104,7 +114,7 @@ function LiveRunStatusView({
   );
 }
 
-export default function App() {
+function AppRoutes() {
   const [parsed, setParsed] = useState<ParsedRoute>(parseRouteFromHash);
 
   useEffect(() => {
@@ -166,4 +176,12 @@ export default function App() {
   }
 
   return <NewPatrolPage onNavigateToReport={navigateToReport} />;
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <AppRoutes />
+    </AuthProvider>
+  );
 }
