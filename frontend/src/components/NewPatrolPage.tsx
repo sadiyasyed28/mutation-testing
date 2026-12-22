@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { MotionConfig } from 'framer-motion';
 import { useTheme } from '../hooks/useTheme';
-import { getConfiguredSourceRepoUrl, hasRuntimeApiToken, patrolApi, setRuntimeApiToken } from '../services/patrolApi';
+import { useAuth } from '../contexts/AuthContext';
+import { getConfiguredSourceRepoUrl, patrolApi, UnauthorizedError } from '../services/patrolApi';
+import { AuthPromptCard } from './AuthPromptCard';
 import {
   INITIAL_VALIDATION_STAGES,
   type AdvancedPatrolConfig,
@@ -42,10 +44,10 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
   const [validationError, setValidationError] = useState<string | undefined>(undefined);
   const [isStarting, setIsStarting] = useState(false);
 
+  const { isAuthenticated } = useAuth();
   const [previousRuns, setPreviousRuns] = useState<PatrolRun[]>([]);
   const [runsError, setRunsError] = useState<string | undefined>(undefined);
-  const [isLoadingRuns, setIsLoadingRuns] = useState(true);
-  const [apiTokenInput, setApiTokenInput] = useState('');
+  const [isLoadingRuns, setIsLoadingRuns] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -61,8 +63,15 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
 
   const canSubmit = parsedUrl.isValid && !isStarting && validationPhase !== 'validating';
 
-  // Load previous runs directly from GET /api/patrol/runs on mount
+  // Load previous runs directly from GET /api/patrol/runs only when authenticated
   useEffect(() => {
+    if (!isAuthenticated) {
+      setPreviousRuns([]);
+      setRunsError(undefined);
+      setIsLoadingRuns(false);
+      return;
+    }
+
     const controller = new AbortController();
     setIsLoadingRuns(true);
     setRunsError(undefined);
@@ -76,7 +85,9 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
       .catch((err) => {
         if (controller.signal.aborted) return;
         setPreviousRuns([]);
-        setRunsError(err instanceof Error ? err.message : 'Failed to load previous runs.');
+        if (!(err instanceof UnauthorizedError)) {
+          setRunsError(err instanceof Error ? err.message : 'Failed to load previous runs.');
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -85,7 +96,7 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
       });
 
     return () => controller.abort();
-  }, []);
+  }, [isAuthenticated]);
 
   const buildPayload = useCallback((): PatrolConfigPayload => {
     return {
@@ -156,32 +167,9 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
           <div className="space-y-8">
             <PageHeader />
 
-            <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-4 space-y-2">
-              <label
-                htmlFor="patrol-api-token"
-                className="block text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]"
-              >
-                API Access Token (in-memory only)
-              </label>
-              <input
-                id="patrol-api-token"
-                type="password"
-                autoComplete="off"
-                value={apiTokenInput}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setApiTokenInput(next);
-                  setRuntimeApiToken(next);
-                }}
-                placeholder="Enter PATROL_API_TOKEN"
-                className="w-full rounded border border-[var(--border)] bg-[var(--bg-page)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:ring-2 focus:ring-[var(--border)]"
-              />
-              {!hasRuntimeApiToken() && (
-                <p className="text-xs text-[var(--text-muted)]">
-                  Required for starting patrols, viewing history, and cancelling runs. Never stored in browser storage.
-                </p>
-              )}
-            </div>
+            {!isAuthenticated && (
+              <AuthPromptCard />
+            )}
 
             <RepositoryConfigurationCard
               repositoryUrl={repositoryUrl}
