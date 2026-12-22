@@ -99,4 +99,17 @@ describe('DockerSandboxRunner', () => {
     expect(runDocker.mock.calls[1]?.[0]?.slice(0, 2)).toEqual(['rm', '-f']);
     await expect(access(sb.rootDir)).rejects.toThrow();
   });
+
+  it('6. mounts nodeModulesVolume read-only at /workspace/node_modules:ro when provided', async () => {
+    const runDocker = vi.fn().mockResolvedValue({ exitCode: 0, stdout: 'ok', stderr: '', timedOut: false });
+    const runner = new DockerSandboxRunner({ nodeModulesVolume: 'night-patrol-nm-test123' }, { runDocker });
+    const sb = await runner.createSandbox();
+    try {
+      await runner.runCandidateTest(sb, 'test/a.test.ts', 5000);
+      const args = runDocker.mock.calls[0]?.[0] as string[];
+      expect(args).toContain('night-patrol-nm-test123:/workspace/node_modules:ro');
+    } finally {
+      await runner.cleanup(sb);
+    }
+  });
 });

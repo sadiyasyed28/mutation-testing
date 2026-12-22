@@ -164,6 +164,7 @@ describe('Patrol HTTP API', () => {
   it('6. handles concurrent submissions and lists all runs', async () => {
     let i = 0;
     const base = await startServer({
+      maxConcurrentRuns: 5,
       runPatrol: vi.fn().mockImplementation(async (req) => makeFakeReport(req.runId)),
       generateRunId: () => `run-${++i}`,
     });
@@ -186,9 +187,12 @@ describe('Patrol HTTP API', () => {
     expect(listData.runs).toHaveLength(2);
   });
 
-  it('7. honestly returns 501 for cancel when safe cancellation is unsupported', async () => {
+  it('7. cancels an active run, ignores late results, and is idempotent on repeat cancel', async () => {
+    let resolvePatrol!: (r: PatrolReport) => void;
     const base = await startServer({
-      runPatrol: vi.fn().mockImplementation(async (req) => makeFakeReport(req.runId)),
+      runPatrol: vi.fn().mockImplementation(
+        () => new Promise<PatrolReport>((resolve) => { resolvePatrol = resolve; })
+      ),
       generateRunId: () => 'run-cancel',
     });
 
@@ -199,10 +203,41 @@ describe('Patrol HTTP API', () => {
     });
 
     const cancelRes = await fetch(`${base}/api/patrol/runs/run-cancel/cancel`, { method: 'POST' });
-    expect(cancelRes.status).toBe(501);
-    const data = (await cancelRes.json()) as { cancelled: boolean; supported: boolean };
-    expect(data.cancelled).toBe(false);
-    expect(data.supported).toBe(false);
+    expect(cancelRes.status).toBe(200);
+    const data = (await cancelRes.json()) as { cancelled: boolean; status: string };
+    expect(data.cancelled).toBe(true);
+    expect(data.status).toBe('CANCELLED');
+
+    // Repeated cancel is idempotent.
+    const repeatRes = await fetch(`${base}/api/patrol/runs/run-cancel/cancel`, { method: 'POST' });
+    expect(repeatRes.status).toBe(200);
+    expect(((await repeatRes.json()) as { alreadyCancelled?: boolean }).alreadyCancelled).toBe(true);
+
+    // Late async resolution must NOT overwrite CANCELLED with COMPLETED.
+    resolvePatrol(makeFakeReport('run-cancel'));
+    await new Promise((r) => setTimeout(r, 25));
+
+    const statusRes = await fetch(`${base}/api/patrol/runs/run-cancel`);
+    expect(((await statusRes.json()) as { status: string }).status).toBe('CANCELLED');
+  });
+
+  it('10. returns 409 when cancelling an already-completed run and 404 for unknown ID', async () => {
+    const base = await startServer({
+      runPatrol: vi.fn().mockImplementation(async (req) => makeFakeReport(req.runId)),
+      generateRunId: () => 'run-done',
+    });
+
+    expect((await fetch(`${base}/api/patrol/runs/missing/cancel`, { method: 'POST' })).status).toBe(404);
+
+    await fetch(`${base}/api/patrol/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validBody),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const cancelDone = await fetch(`${base}/api/patrol/runs/run-done/cancel`, { method: 'POST' });
+    expect(cancelDone.status).toBe(409);
   });
 
   it('8. serves GET /api/health with the same contract as GET /health', async () => {
@@ -233,5 +268,95 @@ describe('Patrol HTTP API', () => {
     expect(preflight.status).toBe(204);
     expect(preflight.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
     expect(preflight.headers.get('access-control-allow-headers')).toContain('Content-Type');
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('Authorization');
+  });
+
+  it('11. requires Bearer token on /api/patrol/* while keeping /health public', async () => {
+    const token = 'test-patrol-api-token-123456';
+    const base = await startServer({ apiToken: token });
+
+    expect((await fetch(`${base}/health`)).status).toBe(200);
+    expect((await fetch(`${base}/api/health`)).status).toBe(200);
+    expect((await fetch(`${base}/api/patrol/runs`)).status).toBe(401);
+    expect(
+      (await fetch(`${base}/api/patrol/runs`, { headers: { Authorization: 'Bearer wrong-token' } })).status
+    ).toBe(401);
+    expect(
+      (await fetch(`${base}/api/patrol/runs`, { headers: { Authorization: `Bearer ${token}` } })).status
+    ).toBe(200);
+  });
+
+  it('12. enforces maxBodyBytes with HTTP 413', async () => {
+    const base = await startServer({ maxBodyBytes: 64 });
+    const res = await fetch(`${base}/api/patrol/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pad: 'x'.repeat(200) }),
+    });
+    expect(res.status).toBe(413);
+  });
+
+  it('13. enforces MAX_CONCURRENT_RUNS with HTTP 429 and releases slot on completion', async () => {
+    let resolveFirst!: (r: PatrolReport) => void;
+    const base = await startServer({
+      maxConcurrentRuns: 1,
+      runPatrol: vi
+        .fn()
+        .mockImplementationOnce(() => new Promise<PatrolReport>((resolve) => { resolveFirst = resolve; }))
+        .mockImplementationOnce(async (req) => makeFakeReport(req.runId)),
+      generateRunId: (() => { let n = 0; return () => `conc-${++n}`; })(),
+    });
+
+    const first = await fetch(`${base}/api/patrol/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validBody),
+    });
+    expect(first.status).toBe(202);
+
+    const blocked = await fetch(`${base}/api/patrol/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validBody),
+    });
+    expect(blocked.status).toBe(429);
+
+    resolveFirst(makeFakeReport('conc-1'));
+    await new Promise((r) => setTimeout(r, 25));
+
+    const next = await fetch(`${base}/api/patrol/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validBody),
+    });
+    expect(next.status).toBe(202);
+  });
+
+  it('14. enforces per-client rate limit with HTTP 429', async () => {
+    const base = await startServer({
+      maxConcurrentRuns: 5,
+      rateLimitMaxRequests: 2,
+      rateLimitWindowMs: 60_000,
+      runPatrol: vi.fn().mockImplementation(async (req) => makeFakeReport(req.runId)),
+    });
+
+    const r1 = await fetch(`${base}/api/patrol/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validBody),
+    });
+    const r2 = await fetch(`${base}/api/patrol/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validBody),
+    });
+    const r3 = await fetch(`${base}/api/patrol/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validBody),
+    });
+    expect(r1.status).toBe(202);
+    expect(r2.status).toBe(202);
+    expect(r3.status).toBe(429);
   });
 });

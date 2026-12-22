@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { redactSecrets } from '../agents/verifier.js';
 import {
@@ -23,11 +23,45 @@ export interface PatrolApiDeps {
   store?: PatrolRunStore;
   dbPath?: string;
   corsOrigin?: string;
+  apiToken?: string;
+  maxConcurrentRuns?: number;
+  maxBodyBytes?: number;
+  rateLimitMaxRequests?: number;
+  rateLimitWindowMs?: number;
   repositoryInspector?: RepositoryInspector;
   patrolDeps?: PatrolDeps;
   runPatrol?: (request: PatrolRequest, deps?: PatrolDeps) => Promise<PatrolReport>;
   generateRunId?: () => string;
   now?: () => string;
+}
+
+const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MB
+const DEFAULT_MAX_CONCURRENT_RUNS = 1;
+const DEFAULT_RATE_LIMIT_MAX = 10;
+const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
+
+function isAuthorizedBearer(req: IncomingMessage, expectedToken?: string): boolean {
+  if (!expectedToken) {
+    return true;
+  }
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) {
+    return false;
+  }
+  const provided = auth.slice('Bearer '.length).trim();
+  const a = Buffer.from(provided, 'utf-8');
+  const b = Buffer.from(expectedToken, 'utf-8');
+  if (a.length !== b.length) {
+    return false;
+  }
+  return timingSafeEqual(a, b);
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body exceeds maximum allowed size');
+    this.name = 'PayloadTooLargeError';
+  }
 }
 
 function parseAllowedOrigins(raw?: string): Set<string> {
@@ -52,7 +86,7 @@ function applyCorsHeaders(
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -64,10 +98,16 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.end(payload);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage, maxBytes = DEFAULT_MAX_BODY_BYTES): Promise<unknown> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf-8').trim();
   if (raw.length === 0) {
@@ -121,6 +161,29 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
   const now = deps.now ?? (() => new Date().toISOString());
 
   const allowedOrigins = parseAllowedOrigins(deps.corsOrigin ?? process.env.CORS_ORIGIN);
+  const apiToken = deps.apiToken ?? process.env.PATROL_API_TOKEN;
+  const maxConcurrentRuns =
+    deps.maxConcurrentRuns ??
+    (Number(process.env.MAX_CONCURRENT_RUNS) || DEFAULT_MAX_CONCURRENT_RUNS);
+  const maxBodyBytes = deps.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const rateLimitMax = deps.rateLimitMaxRequests ?? DEFAULT_RATE_LIMIT_MAX;
+  const rateLimitWindowMs = deps.rateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS;
+
+  const activeControllers = new Map<string, AbortController>();
+  const rateBuckets = new Map<string, number[]>();
+  let activeReservations = 0;
+
+  const isRateLimited = (clientKey: string): boolean => {
+    const ts = Date.now();
+    const prev = (rateBuckets.get(clientKey) ?? []).filter((t) => ts - t < rateLimitWindowMs);
+    if (prev.length >= rateLimitMax) {
+      rateBuckets.set(clientKey, prev);
+      return true;
+    }
+    prev.push(ts);
+    rateBuckets.set(clientKey, prev);
+    return false;
+  };
 
   // Mark any previously RUNNING runs as INTERRUPTED on startup (never auto-rerun).
   store.markInterruptedRuns(now());
@@ -138,114 +201,158 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
       return;
     }
 
-    // GET /health and GET /api/health
+    // GET /health and GET /api/health (public)
     if (method === 'GET' && (pathname === '/health' || pathname === '/api/health')) {
       sendJson(res, 200, { status: 'ok', timestamp: now() });
       return;
     }
 
+    // Require Bearer token on all /api/patrol/* endpoints when configured.
+    if (pathname.startsWith('/api/patrol/') && !isAuthorizedBearer(req, apiToken)) {
+      sendJson(res, 401, { error: 'Unauthorized: missing or invalid Bearer token' });
+      return;
+    }
+
     // POST /api/patrol/runs
     if (method === 'POST' && pathname === '/api/patrol/runs') {
-      let body: unknown;
-      try {
-        body = await readJsonBody(req);
-      } catch {
-        sendJson(res, 400, { error: 'Malformed JSON request body' });
+      const clientKey = req.socket.remoteAddress ?? 'unknown';
+      if (isRateLimited(clientKey)) {
+        sendJson(res, 429, { error: 'Rate limit exceeded for patrol creation' });
         return;
       }
 
-      let preparedRequest: Omit<PatrolRequest, 'runId'>;
-      let isManagedWorkspace = false;
-      if (
-        body &&
-        typeof body === 'object' &&
-        typeof (body as Record<string, unknown>).repositoryUrl === 'string'
-      ) {
+      if (activeReservations >= maxConcurrentRuns) {
+        sendJson(res, 429, { error: `Maximum concurrent runs (${maxConcurrentRuns}) reached` });
+        return;
+      }
+
+      // Reserve slot atomically before awaiting body read / repo preparation.
+      activeReservations += 1;
+      let reservationTransferred = false;
+
+      try {
+        let body: unknown;
         try {
-          preparedRequest = await buildPatrolRequestFromSubmission(
-            body as FrontendPatrolSubmission,
-            repositoryInspector
-          );
-          isManagedWorkspace = true;
+          body = await readJsonBody(req, maxBodyBytes);
         } catch (err) {
-          const msg =
-            err instanceof RepositoryAdapterError
-              ? err.message
-              : err instanceof Error
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(res, 413, { error: 'Request body exceeds 1 MB limit' });
+            return;
+          }
+          sendJson(res, 400, { error: 'Malformed JSON request body' });
+          return;
+        }
+
+        let preparedRequest: Omit<PatrolRequest, 'runId'>;
+        let isManagedWorkspace = false;
+        if (
+          body &&
+          typeof body === 'object' &&
+          typeof (body as Record<string, unknown>).repositoryUrl === 'string'
+        ) {
+          try {
+            preparedRequest = await buildPatrolRequestFromSubmission(
+              body as FrontendPatrolSubmission,
+              repositoryInspector
+            );
+            isManagedWorkspace = true;
+          } catch (err) {
+            const msg =
+              err instanceof RepositoryAdapterError
                 ? err.message
-                : String(err);
-          sendJson(res, 400, { error: redactSecrets(msg) });
+                : err instanceof Error
+                  ? err.message
+                  : String(err);
+            sendJson(res, 400, { error: redactSecrets(msg) });
+            return;
+          }
+        } else {
+          const validation = validatePatrolRequestBody(body);
+          if (!validation.ok) {
+            sendJson(res, 400, { error: validation.error });
+            return;
+          }
+          preparedRequest = validation.request;
+        }
+
+        let runId = generateRunId();
+        if (store.hasRun(runId)) {
+          runId = `${runId}-${randomUUID().slice(0, 8)}`;
+        }
+
+        const createdAt = now();
+        const entry: StoredPatrolRun = {
+          runId,
+          moduleId: preparedRequest.moduleId,
+          status: 'RUNNING',
+          stage: 'running',
+          createdAt,
+          updatedAt: createdAt,
+          request: preparedRequest,
+        };
+
+        try {
+          store.createRun(entry);
+        } catch (err) {
+          sendJson(res, 500, {
+            error: redactSecrets(
+              `Failed to persist patrol run: ${err instanceof Error ? err.message : String(err)}`
+            ),
+          });
           return;
         }
-      } else {
-        const validation = validatePatrolRequestBody(body);
-        if (!validation.ok) {
-          sendJson(res, 400, { error: validation.error });
-          return;
-        }
-        preparedRequest = validation.request;
-      }
 
-      let runId = generateRunId();
-      if (store.hasRun(runId)) {
-        runId = `${runId}-${randomUUID().slice(0, 8)}`;
-      }
+        reservationTransferred = true;
+        // Start asynchronously; do not block the HTTP response.
+        const controller = new AbortController();
+        activeControllers.set(runId, controller);
+        const fullRequest: PatrolRequest = { ...preparedRequest, runId };
+        Promise.resolve()
+          .then(() =>
+            runPatrol(fullRequest, { ...deps.patrolDeps, signal: controller.signal })
+          )
+          .then((report) => {
+            if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
+              return;
+            }
+            store.updateRun(runId, {
+              status: report.status,
+              stage: report.status === 'FAILED' ? 'failed' : 'completed',
+              report,
+              updatedAt: now(),
+            });
+          })
+          .catch((err) => {
+            if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
+              return;
+            }
+            store.updateRun(runId, {
+              status: 'FAILED',
+              stage: 'failed',
+              errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
+              updatedAt: now(),
+            });
+          })
+          .finally(() => {
+            activeControllers.delete(runId);
+            activeReservations = Math.max(0, activeReservations - 1);
+            if (isManagedWorkspace) {
+              void cleanupManagedWorkspace(preparedRequest.modulePath).catch(() => undefined);
+            }
+          });
 
-      const createdAt = now();
-      const entry: StoredPatrolRun = {
-        runId,
-        moduleId: preparedRequest.moduleId,
-        status: 'RUNNING',
-        stage: 'running',
-        createdAt,
-        updatedAt: createdAt,
-        request: preparedRequest,
-      };
-
-      try {
-        store.createRun(entry);
-      } catch (err) {
-        sendJson(res, 500, {
-          error: redactSecrets(
-            `Failed to persist patrol run: ${err instanceof Error ? err.message : String(err)}`
-          ),
+        sendJson(res, 202, {
+          runId,
+          status: entry.status,
+          stage: entry.stage,
+          createdAt: entry.createdAt,
         });
         return;
+      } finally {
+        if (!reservationTransferred) {
+          activeReservations = Math.max(0, activeReservations - 1);
+        }
       }
-
-      // Start asynchronously; do not block the HTTP response.
-      const fullRequest: PatrolRequest = { ...preparedRequest, runId };
-      Promise.resolve()
-        .then(() => runPatrol(fullRequest, deps.patrolDeps))
-        .then((report) => {
-          store.updateRun(runId, {
-            status: report.status,
-            stage: report.status === 'FAILED' ? 'failed' : 'completed',
-            report,
-            updatedAt: now(),
-          });
-        })
-        .catch((err) => {
-          store.updateRun(runId, {
-            status: 'FAILED',
-            stage: 'failed',
-            errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
-            updatedAt: now(),
-          });
-        })
-        .finally(() => {
-          if (isManagedWorkspace) {
-            void cleanupManagedWorkspace(preparedRequest.modulePath).catch(() => undefined);
-          }
-        });
-
-      sendJson(res, 202, {
-        runId,
-        status: entry.status,
-        stage: entry.stage,
-        createdAt: entry.createdAt,
-      });
-      return;
     }
 
     // GET /api/patrol/runs
@@ -291,15 +398,43 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
     const cancelMatch = pathname.match(/^\/api\/patrol\/runs\/([^/]+)\/cancel$/);
     if (method === 'POST' && cancelMatch) {
       const runId = decodeURIComponent(cancelMatch[1]!);
-      if (!store.hasRun(runId)) {
+      const entry = store.getRun(runId);
+      if (!entry) {
         sendJson(res, 404, { error: `Unknown run ID: ${runId}` });
         return;
       }
-      sendJson(res, 501, {
+      if (entry.status === 'CANCELLED') {
+        sendJson(res, 200, {
+          runId,
+          cancelled: true,
+          alreadyCancelled: true,
+          status: 'CANCELLED',
+        });
+        return;
+      }
+      if (entry.status !== 'RUNNING') {
+        sendJson(res, 409, {
+          runId,
+          cancelled: false,
+          status: entry.status,
+          reason: `Cannot cancel run in terminal status: ${entry.status}`,
+        });
+        return;
+      }
+
+      const controller = activeControllers.get(runId);
+      controller?.abort();
+      activeControllers.delete(runId);
+      store.updateRun(runId, {
+        status: 'CANCELLED',
+        stage: 'cancelled',
+        updatedAt: now(),
+        errorMessage: 'Patrol run cancelled by request',
+      });
+      sendJson(res, 200, {
         runId,
-        cancelled: false,
-        supported: false,
-        reason: 'Safe cancellation is not yet supported across all underlying patrol stages',
+        cancelled: true,
+        status: 'CANCELLED',
       });
       return;
     }

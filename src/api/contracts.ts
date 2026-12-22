@@ -36,9 +36,10 @@ export type PatrolResultResponse = PatrolReport;
 
 export interface CancelPatrolResponse {
   runId: string;
-  cancelled: false;
-  supported: false;
-  reason: string;
+  cancelled: boolean;
+  alreadyCancelled?: boolean;
+  status: StoredRunStatus;
+  reason?: string;
 }
 
 export interface ApiErrorResponse {

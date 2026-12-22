@@ -37,6 +37,7 @@ export interface HandoffPipelineInput {
   testWriterConfig: TestWriterConfig;
   sandboxConfig: SandboxConfig;
   existingTestContext?: string;
+  skipMutantIds?: string[];
 }
 
 export interface HandoffPipelineDeps {
@@ -48,6 +49,7 @@ export interface HandoffPipelineDeps {
   ) => Promise<TestGenerationResult>;
   tirionDeps?: TirionAdapterDeps;
   sensitiveValues?: string[];
+  signal?: AbortSignal;
   now?: () => number;
 }
 
@@ -61,6 +63,24 @@ export interface HandoffPipelineResult {
   blocked: number;
   failed: number;
   results: HandoffMutantResult[];
+}
+
+function sanitizeMutantIdForFilename(mutantId: string): string {
+  const cleaned = mutantId.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+  return cleaned.length > 0 ? cleaned : 'unknown';
+}
+
+export function resolveCandidateTestPath(
+  candidate: CandidateTest,
+  approvedTestRoot?: string
+): string {
+  const provided = candidate.testFilePath?.trim();
+  if (provided && provided.length > 0) {
+    return provided;
+  }
+  const root = (approvedTestRoot ?? 'test').replace(/\\/g, '/').replace(/\/+$/, '');
+  const safeId = sanitizeMutantIdForFilename(candidate.mutantId);
+  return `${root}/night-patrol-${safeId}.test.ts`;
 }
 
 function mapVerificationStatus(ev: VerificationEvidence): HandoffStatus {
@@ -80,9 +100,14 @@ export async function runMutationToVerificationHandoff(
   const survivorsById = new Map<string, Survivor>();
   const mutatedSourceById = new Map<string, string>();
 
+  const skipSet = new Set(input.skipMutantIds ?? []);
+
   // 1. Identify surviving mutants and reconstruct exact mutated source.
   for (const survivor of input.mutationResult.survivors) {
     if (survivor.status.toLowerCase() !== 'survived') {
+      continue;
+    }
+    if (skipSet.has(survivor.id)) {
       continue;
     }
 
@@ -150,6 +175,7 @@ export async function runMutationToVerificationHandoff(
       mutationResult: input.mutationResult,
       sourceContexts,
       config: input.testWriterConfig,
+      ...(deps.signal ? { signal: deps.signal } : {}),
     },
     {
       generate: deps.generateTestsFn,
@@ -165,6 +191,9 @@ export async function runMutationToVerificationHandoff(
 
   // 3. Verify each candidate against exact original & reconstructed mutated source.
   for (const mutantId of verifiableSurvivors) {
+    if (deps.signal?.aborted) {
+      break;
+    }
     const survivor = survivorsById.get(mutantId)!;
     const candidate = candidateByMutant.get(mutantId);
     if (!candidate) {
@@ -186,11 +215,16 @@ export async function runMutationToVerificationHandoff(
     const candidateId = `cand-${mutantId}`;
     const originalSource = input.originalSources[survivor.file]!;
     const mutatedSource = mutatedSourceById.get(mutantId)!;
+    const targetTestFile = resolveCandidateTestPath(
+      candidate,
+      input.sandboxConfig.approvedTestRoot ?? input.testWriterConfig.approvedTestWorkspace
+    );
 
     const evidence = await verifyCandidateTest(
       {
         candidateId,
         candidate,
+        targetTestFile,
         expectedMutant: {
           mutantId: survivor.id,
           file: survivor.file,

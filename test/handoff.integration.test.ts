@@ -177,4 +177,137 @@ describe('Mutation-to-Verification Handoff Pipeline', () => {
     expect(res.blocked).toBe(1);
     expect(res.results[0]?.status).toBe('BLOCKED');
   });
+
+  it('5. derives a deterministic path under approvedTestRoot when Tirion omits testFilePath', async () => {
+    const runner = makeSandboxRunner();
+    const generateTestsFn = vi.fn().mockResolvedValue({
+      status: 'COMPLETED',
+      durationMs: 40,
+      exitCode: 0,
+      generatedTests: {
+        code: 'it("allows price 0", () => { expect(calculateDiscount(0, 10)).toBe(0); });',
+        explanation: 'Kills boundary mutant',
+      },
+      stdout: JSON.stringify({ final_text: 'it("allows price 0", () => {});' }),
+      stderr: '',
+      isValid: true,
+      validationErrors: [],
+    } satisfies TestGenerationResult);
+
+    const res = await runMutationToVerificationHandoff(
+      {
+        moduleId: 'pricing',
+        mutationResult: makeMutationResult([baseSurvivor]),
+        originalSources: { 'src/discount.ts': originalDiscount },
+        testWriterConfig: { tirion: { workspaceDir: '/repo', approvedTestRoot: 'fixtures/pricing/test' } },
+        sandboxConfig: { approvedTestRoot: 'fixtures/pricing/test' },
+      },
+      { sandboxRunner: runner, generateTestsFn }
+    );
+
+    expect(res.accepted).toBe(1);
+    expect(runner.writeCandidateTest).toHaveBeenCalledWith(
+      expect.anything(),
+      'fixtures/pricing/test/night-patrol-m-discount-1.test.ts',
+      expect.stringContaining('calculateDiscount(0, 10)')
+    );
+    expect(res.results[0]?.evidence?.candidateTestPath).toBe(
+      'fixtures/pricing/test/night-patrol-m-discount-1.test.ts'
+    );
+  });
+
+  it('6. preserves valid candidate testFilePath when Tirion supplies one', async () => {
+    const runner = makeSandboxRunner();
+    const generateTestsFn = vi.fn().mockResolvedValue(
+      makeTirionSuccess('it("allows price 0", () => {});', 'test/custom-boundary.test.ts')
+    );
+
+    const res = await runMutationToVerificationHandoff(
+      {
+        moduleId: 'pricing',
+        mutationResult: makeMutationResult([baseSurvivor]),
+        originalSources: { 'src/discount.ts': originalDiscount },
+        testWriterConfig: { tirion: { workspaceDir: '/repo', approvedTestRoot: 'test' } },
+        sandboxConfig: { approvedTestRoot: 'test' },
+      },
+      { sandboxRunner: runner, generateTestsFn }
+    );
+
+    expect(res.accepted).toBe(1);
+    expect(runner.writeCandidateTest).toHaveBeenCalledWith(
+      expect.anything(),
+      'test/custom-boundary.test.ts',
+      expect.any(String)
+    );
+  });
+
+  it('7. rejects path traversal in candidate testFilePath before writing to sandbox', async () => {
+    const runner = makeSandboxRunner();
+    const generateTestsFn = vi.fn().mockResolvedValue(
+      makeTirionSuccess('it("bad", () => {});', '../outside/evil.test.ts')
+    );
+
+    const res = await runMutationToVerificationHandoff(
+      {
+        moduleId: 'pricing',
+        mutationResult: makeMutationResult([baseSurvivor]),
+        originalSources: { 'src/discount.ts': originalDiscount },
+        testWriterConfig: { tirion: { workspaceDir: '/repo', approvedTestRoot: 'test' } },
+        sandboxConfig: { approvedTestRoot: 'test' },
+      },
+      { sandboxRunner: runner, generateTestsFn }
+    );
+
+    expect(res.failed).toBe(1);
+    expect(res.accepted).toBe(0);
+    expect(runner.writeCandidateTest).not.toHaveBeenCalled();
+  });
+
+  it('8. skips already-accepted mutant IDs and processes remaining survivors independently', async () => {
+    const runner = makeSandboxRunner();
+    const sAccepted = { ...baseSurvivor, id: '5' };
+    const sFail = { ...baseSurvivor, id: '6' };
+    const sOk = { ...baseSurvivor, id: '7' };
+
+    const generateTestsFn = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: 'FAILED',
+        durationMs: 10,
+        exitCode: 1,
+        generatedTests: null,
+        stdout: '',
+        stderr: 'provider error',
+        isValid: false,
+        validationErrors: ['failed'],
+        errorMessage: 'provider error',
+      } satisfies TestGenerationResult)
+      .mockResolvedValueOnce(
+        makeTirionSuccess('it("kills 7", () => { expect(calculateDiscount(0, 10)).toBe(0); });', 'test/m7.test.ts')
+      );
+
+    const res = await runMutationToVerificationHandoff(
+      {
+        moduleId: 'pricing',
+        mutationResult: makeMutationResult([sAccepted, sFail, sOk]),
+        originalSources: { 'src/discount.ts': originalDiscount },
+        testWriterConfig: {
+          maxRetries: 0,
+          tirion: { workspaceDir: '/repo', approvedTestRoot: 'test' },
+        },
+        sandboxConfig: { approvedTestRoot: 'test' },
+        skipMutantIds: ['5'],
+      },
+      { sandboxRunner: runner, generateTestsFn }
+    );
+
+    expect(generateTestsFn).toHaveBeenCalledTimes(2);
+    expect(generateTestsFn.mock.calls.map((c) => c[0]?.mutantId)).toEqual(['6', '7']);
+    expect(res.verifiableSurvivors).toBe(2);
+    expect(res.failed).toBe(1);
+    expect(res.accepted).toBe(1);
+    expect(res.results.find((r) => r.mutantId === '5')).toBeUndefined();
+    expect(res.results.find((r) => r.mutantId === '6')?.status).toBe('FAILED');
+    expect(res.results.find((r) => r.mutantId === '7')?.status).toBe('ACCEPTED');
+  });
 });

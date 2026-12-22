@@ -181,6 +181,7 @@ export function buildGenerationRequest(
   const approvedRoot = config.approvedTestWorkspace ?? config.tirion.approvedTestRoot ?? 'test';
 
   const instructions = [
+    'All required source code and context are already provided in this request. Do not explore the repository. Do not use glob, grep, symbol overview, or file-reading tools. Generate one complete, meaningful test directly from the supplied source code. Do NOT modify any files.',
     `Testing framework: ${framework}.`,
     `Approved test workspace: ${approvedRoot}.`,
     task.targetTestFile ? `Target test file: ${task.targetTestFile}.` : '',
@@ -322,7 +323,11 @@ export async function generateCandidateTests(
         generationAttempts += 1;
 
         const request = buildGenerationRequest(task, input.config);
-        lastResult = await generate(request, input.config.tirion, deps.tirionDeps);
+        lastResult = await generate(
+          request,
+          input.config.tirion,
+          input.signal ? { ...deps.tirionDeps, signal: input.signal } : deps.tirionDeps
+        );
 
         if (lastResult.status === 'COMPLETED' && lastResult.isValid && lastResult.generatedTests) {
           break;

@@ -192,4 +192,78 @@ describe('Night Patrol Orchestrator', () => {
     expect(report.status).toBe('FAILED');
     expect(report.errors[0]).toMatch(/Stryker crashed/);
   });
+
+  it('6. returns FAILED without running Stryker when repository preparation fails', async () => {
+    const runStryker = vi.fn();
+    const report = await runNightPatrol(makeRequest(), {
+      runStryker,
+      prepareRepository: vi.fn().mockResolvedValue({
+        status: 'FAILED',
+        generatedConfig: false,
+        inspection: {
+          packageManager: 'unknown',
+          hasLockfile: false,
+          hasTestScript: false,
+          testRunner: 'command',
+          existingStrykerConfig: null,
+        },
+        durationMs: 10,
+        errorMessage: 'Missing package-lock.json',
+      }),
+      sandboxRunner: makeSandbox(),
+    });
+
+    expect(report.status).toBe('FAILED');
+    expect(report.errors[0]).toMatch(/Missing package-lock\.json/);
+    expect(runStryker).not.toHaveBeenCalled();
+  });
+
+  it('7. forwards generated strykerConfigPath to runStryker', async () => {
+    const runStryker = vi.fn().mockResolvedValue(makeMutationResult([survivor1]));
+    const report = await runNightPatrol(makeRequest(), {
+      runStryker,
+      prepareRepository: vi.fn().mockResolvedValue({
+        status: 'READY',
+        strykerConfigPath: '/repo/stryker.patrol.config.json',
+        generatedConfig: true,
+        inspection: {
+          packageManager: 'npm',
+          hasLockfile: true,
+          hasTestScript: true,
+          testRunner: 'vitest',
+          existingStrykerConfig: null,
+        },
+        durationMs: 10,
+      }),
+      generateTestsFn: vi.fn().mockResolvedValue(makeTirionOk()),
+      sandboxRunner: makeSandbox(),
+    });
+
+    expect(report.status).toBe('COMPLETED');
+    expect(runStryker).toHaveBeenCalledWith(
+      '/repo/fixtures/pricing',
+      30_000,
+      expect.objectContaining({ configFile: '/repo/stryker.patrol.config.json' })
+    );
+  });
+
+  it('8. skips handoff and downstream stages when AbortSignal is aborted', async () => {
+    const controller = new AbortController();
+    const generateTestsFn = vi.fn();
+    const runStryker = vi.fn().mockImplementation(async () => {
+      controller.abort();
+      return makeMutationResult([survivor1]);
+    });
+
+    const report = await runNightPatrol(makeRequest(), {
+      runStryker,
+      generateTestsFn,
+      sandboxRunner: makeSandbox(),
+      signal: controller.signal,
+    });
+
+    expect(runStryker).toHaveBeenCalledTimes(1);
+    expect(generateTestsFn).not.toHaveBeenCalled();
+    expect(report.handoff.results).toEqual([]);
+  });
 });

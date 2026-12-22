@@ -48,9 +48,10 @@ $env:VITE_API_BASE_URL = "http://127.0.0.1:4100"
 npm.cmd run dev -- --port 5173
 ```
 
-## 5. Known Limitations & Next Task
+## 5. Known Limitations & Remaining Real-E2E Blockers
 
-- `data/` SQLite database files and `.env*` must never be committed.
-- Safe cancellation (`POST /api/patrol/runs/:runId/cancel`) returns `501` until subprocess cancellation is wired.
-- Browser UI was not automated via Chrome DevTools because remote debugging was not enabled on the host Chrome instance.
-- **Next task:** Run a live browser smoke check of `http://localhost:5173` against `http://127.0.0.1:4100`, then wire `MorningReportPage` / `ExecutionEvidencePage` to any remaining backend telemetry (e.g. heartbeats/logs) as needed.
+- **Cloned-repo dependency install & Stryker config:** `GitRepositoryInspector` intentionally does **not** run `npm install` or generate `stryker.config.json` during inspection for security; a freshly cloned public repo without pre-installed dependencies/config cannot run Stryker directly yet.
+- **Cancellation:** `POST /api/patrol/runs/:runId/cancel` returns `501` until safe subprocess cancellation is wired across Stryker/Docker.
+- **Local DB:** `data/` SQLite database files and `.env*` must never be committed.
+- **Consolidated `main` frontend:** Latest frontend is already pushed to `origin/main` (`5f65438`) and deployed on Vercel (set `VITE_API_BASE_URL` to the public backend HTTPS URL and `CORS_ORIGIN` on the backend to the Vercel origin).
+- **Exact next task:** Add isolated, container-only dependency preparation + `stryker.config.json` generation (never running arbitrary install scripts on the host), then execute a live end-to-end patrol on a small public TypeScript repository.

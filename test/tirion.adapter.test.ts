@@ -460,4 +460,55 @@ describe('Tirion CLI adapter', () => {
     expect(parsed.candidate).toBeNull();
     expect(parsed.error).toMatch(/did not contain test code/i);
   });
+
+  it('29. includes redacted stderr diagnostics in errorMessage on non-zero exit', async () => {
+    const result = await generateTests(baseRequest, baseConfig, {
+      execute: vi.fn().mockResolvedValue({
+        exitCode: 1,
+        timedOut: false,
+        stdout: '',
+        stderr: 'warning: stopped at the model-request limit with Bearer AIzaSySecretKey999',
+      }),
+    });
+
+    expect(result.status).toBe('FAILED');
+    expect(result.errorMessage).toContain('model-request limit');
+    expect(result.errorMessage).not.toContain('AIzaSySecretKey999');
+    expect(result.errorMessage).toContain('[REDACTED]');
+  });
+
+  it('30. returns cancelled result with no candidate when executor reports aborted', async () => {
+    const controller = new AbortController();
+    const execute = vi.fn().mockImplementation(async (_args, _cfg, _term, sig) => {
+      expect(sig).toBe(controller.signal);
+      controller.abort();
+      return { exitCode: null, timedOut: false, aborted: true, stdout: '', stderr: '' };
+    });
+
+    const result = await generateTests(baseRequest, baseConfig, {
+      execute,
+      signal: controller.signal,
+    });
+
+    expect(result.status).toBe('FAILED');
+    expect(result.isValid).toBe(false);
+    expect(result.generatedTests).toBeNull();
+    expect(result.errorMessage).toMatch(/cancelled/i);
+  });
+
+  it('31. defaultTirionExecutor returns immediately if AbortSignal is pre-aborted', async () => {
+    const { defaultTirionExecutor } = await import('../src/adapters/tirion.js');
+    const controller = new AbortController();
+    controller.abort();
+
+    const res = await defaultTirionExecutor(
+      ['--prompt', 'hello'],
+      { executablePath: 'does-not-exist-tirion', workspaceDir: process.cwd() },
+      vi.fn(),
+      controller.signal
+    );
+
+    expect(res.aborted).toBe(true);
+    expect(res.spawnError).toBeUndefined();
+  });
 });

@@ -46,6 +46,7 @@ export interface GeneratedTestCandidate {
 export interface TirionExecutionResult {
   exitCode: number | null;
   timedOut: boolean;
+  aborted?: boolean;
   signal?: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
@@ -67,12 +68,14 @@ export interface TestGenerationResult {
 export type TirionExecutor = (
   args: string[],
   config: TirionConfig,
-  terminateProcess: (child: ChildProcess) => void
+  terminateProcess: (child: ChildProcess) => void,
+  signal?: AbortSignal
 ) => Promise<TirionExecutionResult>;
 
 export interface TirionAdapterDeps {
   execute?: TirionExecutor;
   terminateProcess?: (child: ChildProcess) => void;
+  signal?: AbortSignal;
   now?: () => number;
 }
 
@@ -298,12 +301,24 @@ export function resolveTirionExecutable(config: TirionConfig): string {
 export const defaultTirionExecutor: TirionExecutor = async (
   args: string[],
   config: TirionConfig,
-  terminateProcess: (child: ChildProcess) => void = defaultTerminateProcess
+  terminateProcess: (child: ChildProcess) => void = defaultTerminateProcess,
+  signal?: AbortSignal
 ): Promise<TirionExecutionResult> => {
   const executable = resolveTirionExecutable(config);
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   return new Promise<TirionExecutionResult>((resolve) => {
+    if (signal?.aborted) {
+      resolve({
+        exitCode: null,
+        timedOut: false,
+        aborted: true,
+        stdout: '',
+        stderr: '',
+      });
+      return;
+    }
+
     // Pass args as an array without shell interpolation.
     const child = spawn(executable, args, {
       cwd: config.workspaceDir,
@@ -314,14 +329,27 @@ export const defaultTirionExecutor: TirionExecutor = async (
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let aborted = false;
     let settled = false;
+
+    const onAbort = () => {
+      aborted = true;
+      try {
+        terminateProcess(child);
+      } catch {
+        // Process already exited.
+      }
+    };
 
     const finish = (result: TirionExecutionResult) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout?.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
@@ -343,17 +371,19 @@ export const defaultTirionExecutor: TirionExecutor = async (
       finish({
         exitCode: null,
         timedOut,
+        aborted,
         stdout,
         stderr,
         spawnError: err.message,
       });
     });
 
-    child.on('close', (code, signal) => {
+    child.on('close', (code, closeSignal) => {
       finish({
         exitCode: code,
         timedOut,
-        signal,
+        aborted,
+        signal: closeSignal,
         stdout,
         stderr,
       });
@@ -404,7 +434,7 @@ export async function generateTests(
 
   let execResult: TirionExecutionResult;
   try {
-    execResult = await execute(args, config, terminateProcess);
+    execResult = await execute(args, config, terminateProcess, deps.signal);
   } catch (err) {
     return {
       status: 'FAILED',
@@ -435,6 +465,20 @@ export async function generateTests(
     };
   }
 
+  if (execResult.aborted || deps.signal?.aborted) {
+    return {
+      status: 'FAILED',
+      durationMs,
+      exitCode: execResult.exitCode,
+      generatedTests: null,
+      stdout: execResult.stdout,
+      stderr: redactSecrets(execResult.stderr),
+      isValid: false,
+      validationErrors: ['Tirion CLI cancelled by AbortSignal'],
+      errorMessage: 'Tirion CLI cancelled by AbortSignal',
+    };
+  }
+
   if (execResult.timedOut) {
     return {
       status: 'TIMED_OUT',
@@ -453,10 +497,15 @@ export async function generateTests(
     const providerHint = /provider|api key|auth/i.test(execResult.stderr)
       ? ' (check Tirion provider configuration)'
       : '';
+    const redactedStderr = redactSecrets(execResult.stderr).trim();
+    const stderrSnippet =
+      redactedStderr.length > 0
+        ? `: ${redactedStderr.length > 400 ? `${redactedStderr.slice(-400)}` : redactedStderr}`
+        : '';
     const reason =
       execResult.exitCode === null
-        ? `Tirion CLI terminated unexpectedly${execResult.signal ? ` (signal: ${execResult.signal})` : ''}`
-        : `Tirion CLI exited with non-zero code ${execResult.exitCode}${providerHint}`;
+        ? `Tirion CLI terminated unexpectedly${execResult.signal ? ` (signal: ${execResult.signal})` : ''}${stderrSnippet}`
+        : `Tirion CLI exited with non-zero code ${execResult.exitCode}${providerHint}${stderrSnippet}`;
 
     return {
       status: 'FAILED',

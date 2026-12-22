@@ -4,8 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { redactSecrets } from '../agents/verifier.js';
 import type { PatrolReport, PatrolRequest, PatrolRunStatus } from '../orchestrator/patrol.js';
 
-export type StoredRunStatus = 'RUNNING' | 'INTERRUPTED' | PatrolRunStatus;
-export type StoredRunStage = 'initializing' | 'running' | 'completed' | 'failed' | 'interrupted';
+export type StoredRunStatus = 'RUNNING' | 'INTERRUPTED' | 'CANCELLED' | PatrolRunStatus;
+export type StoredRunStage = 'initializing' | 'running' | 'completed' | 'failed' | 'interrupted' | 'cancelled';
 
 export interface StoredPatrolRun {
   runId: string;
