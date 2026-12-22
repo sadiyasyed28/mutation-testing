@@ -62,7 +62,7 @@ describe('reportMapper', () => {
     expect(mapped.repository).toBe('mutation-testing');
     expect(mapped.branch).toBe('feature/core-engine');
     expect(mapped.mutationScoreBefore).toBe(75);
-    expect(mapped.mutationScoreAfter).toBeNull();
+    expect(mapped.mutationScoreAfter).toBe(75);
     expect(mapped.totalTestsAdded).toBe(2);
     expect(mapped.modules[0]?.qualityGate).toBe('not_evaluated');
     expect(mapped.modules[0]?.status).toBe('accepted');
@@ -119,5 +119,39 @@ describe('reportMapper', () => {
     expect(ev.logs).toEqual([]);
     expect(ev.heartbeatIntervals).toEqual([]);
     expect(ev.crashRecovery).toBeNull();
+  });
+
+  it('6. displays actual mutationScoreAfter and counts for PARTIAL runs', () => {
+    const partialReport: BackendPatrolReport = {
+      ...baseReport,
+      status: 'PARTIAL',
+      mutationResult: {
+        status: 'COMPLETED',
+        total: 20,
+        killed: 15,
+        survived: 5,
+        timeout: 0,
+        noCoverage: 0,
+        errors: 0,
+        mutationScore: 75,
+      },
+    };
+    const mapped = mapToMorningReport(
+      { ...baseStatus, status: 'PARTIAL', stage: 'completed' },
+      partialReport
+    );
+
+    expect(mapped.mutationScoreAfter).toBe(75);
+    expect(mapped.narrativeSummary).toContain('PARTIAL');
+    expect(mapped.narrativeSummary).toContain('15 killed');
+    expect(mapped.narrativeSummary).toContain('5 survived');
+    expect(mapped.narrativeSummary).toContain('0 timeout');
+    expect(mapped.narrativeSummary).toContain('0 no coverage');
+    expect(mapped.narrativeSummary).toContain('0 errors');
+    expect(mapped.narrativeSummary).toContain('2 accepted');
+    expect(mapped.narrativeSummary).toContain('1 rejected');
+    expect(mapped.narrativeSummary).toContain('1 unverifiable');
+    expect(mapped.narrativeSummary).toContain('0 blocked');
+    expect(mapped.narrativeSummary).toContain('1 failed');
   });
 });
