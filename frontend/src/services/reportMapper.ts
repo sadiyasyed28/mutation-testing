@@ -14,6 +14,9 @@ export interface BackendPatrolReport {
     total: number;
     killed: number;
     survived: number;
+    timeout?: number;
+    noCoverage?: number;
+    errors?: number;
     mutationScore: number;
   };
   executionPlan: {
@@ -98,9 +101,24 @@ export function mapToMorningReport(
     });
   }
 
-  const beforeScore = report ? report.mutationResult.mutationScore : null;
+  const isFinished = status.status === 'COMPLETED' || status.status === 'PARTIAL';
+  const hasScore = typeof report?.mutationResult?.mutationScore === 'number';
+  const beforeScore = hasScore ? report!.mutationResult.mutationScore : null;
+  const afterScore = isFinished && hasScore ? report!.mutationResult.mutationScore : null;
   const totalTestsAdded = report ? report.summary.accepted : null;
   const acceptedModules = report ? (report.summary.accepted > 0 ? 1 : 0) : 0;
+
+  const countsText = report
+    ? [
+        `${report.mutationResult.killed} killed`,
+        `${report.mutationResult.survived} survived`,
+        report.mutationResult.timeout !== undefined ? `${report.mutationResult.timeout} timeout` : null,
+        report.mutationResult.noCoverage !== undefined ? `${report.mutationResult.noCoverage} no coverage` : null,
+        report.mutationResult.errors !== undefined ? `${report.mutationResult.errors} errors` : null,
+      ]
+        .filter(Boolean)
+        .join(', ')
+    : '';
 
   return {
     runId: status.runId,
@@ -112,13 +130,13 @@ export function mapToMorningReport(
     runtime: report ? formatDuration(report.durationMs) : '—',
     humanInterventions: 0,
     mutationScoreBefore: beforeScore,
-    mutationScoreAfter: null,
+    mutationScoreAfter: afterScore,
     totalTestsAdded,
     totalModules: 1,
     acceptedModules,
     pullRequestsCount: 0,
     narrativeSummary: report
-      ? `Status ${report.status}: ${report.mutationResult.killed}/${report.mutationResult.total} mutants killed (${report.mutationResult.mutationScore}%), ${report.summary.accepted} candidate(s) accepted, ${report.summary.rejected} rejected, ${report.summary.unverifiable} unverifiable, ${report.summary.blocked} blocked, ${report.summary.failed} failed.`
+      ? `${report.status === 'PARTIAL' ? 'PARTIAL (some items incomplete/failed)' : report.status}: ${countsText} (${report.mutationResult.mutationScore}% score). Handoff: ${report.summary.accepted} accepted, ${report.summary.rejected} rejected, ${report.summary.unverifiable} unverifiable, ${report.summary.blocked} blocked, ${report.summary.failed} failed.`
       : `Run status is ${status.status} (stage: ${status.stage}). Report payload is not yet available.`,
     verification: {
       allAcceptedTestsPassed: report ? report.summary.failed === 0 && report.summary.blocked === 0 : null,
