@@ -7,6 +7,7 @@ export const TERMINAL_RUN_STATUSES = new Set([
   'FAILED',
   'BLOCKED',
   'INTERRUPTED',
+  'CANCELLED',
 ]);
 
 export interface UsePatrolRunState {
@@ -56,7 +57,7 @@ export function usePatrolRun(runId: string | undefined): UsePatrolRunState {
         setIsLoading(false);
 
         if (TERMINAL_RUN_STATUSES.has(nextStatus.status)) {
-          if (nextStatus.status !== 'INTERRUPTED') {
+          if (nextStatus.status !== 'INTERRUPTED' && nextStatus.status !== 'CANCELLED') {
             try {
               const report = await patrolApi.getRunResult(runId, controller.signal);
               if (!cancelled) {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { MotionConfig } from 'framer-motion';
 import { useTheme } from '../hooks/useTheme';
-import { getConfiguredSourceRepoUrl, patrolApi } from '../services/patrolApi';
+import { getConfiguredSourceRepoUrl, hasRuntimeApiToken, patrolApi, setRuntimeApiToken } from '../services/patrolApi';
 import {
   INITIAL_VALIDATION_STAGES,
   type AdvancedPatrolConfig,
@@ -45,6 +45,7 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
   const [previousRuns, setPreviousRuns] = useState<PatrolRun[]>([]);
   const [runsError, setRunsError] = useState<string | undefined>(undefined);
   const [isLoadingRuns, setIsLoadingRuns] = useState(true);
+  const [apiTokenInput, setApiTokenInput] = useState('');
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -154,6 +155,33 @@ export function NewPatrolPage({ onNavigateToReport }: NewPatrolPageProps) {
         <main className="mx-auto w-full max-w-[720px] px-4 py-10 sm:px-6 sm:py-12">
           <div className="space-y-8">
             <PageHeader />
+
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-4 space-y-2">
+              <label
+                htmlFor="patrol-api-token"
+                className="block text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]"
+              >
+                API Access Token (in-memory only)
+              </label>
+              <input
+                id="patrol-api-token"
+                type="password"
+                autoComplete="off"
+                value={apiTokenInput}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setApiTokenInput(next);
+                  setRuntimeApiToken(next);
+                }}
+                placeholder="Enter PATROL_API_TOKEN"
+                className="w-full rounded border border-[var(--border)] bg-[var(--bg-page)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:ring-2 focus:ring-[var(--border)]"
+              />
+              {!hasRuntimeApiToken() && (
+                <p className="text-xs text-[var(--text-muted)]">
+                  Required for starting patrols, viewing history, and cancelling runs. Never stored in browser storage.
+                </p>
+              )}
+            </div>
 
             <RepositoryConfigurationCard
               repositoryUrl={repositoryUrl}

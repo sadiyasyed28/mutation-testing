@@ -26,6 +26,7 @@ export interface PatrolApiService {
   startRun(payload: PatrolConfigPayload, signal?: AbortSignal): Promise<PatrolRunCreatedResponse>;
   getRunStatus(runId: string, signal?: AbortSignal): Promise<BackendRunStatus>;
   getRunResult(runId: string, signal?: AbortSignal): Promise<unknown>;
+  cancelRun(runId: string, signal?: AbortSignal): Promise<{ runId: string; cancelled: boolean; status: string }>;
   getPreviousRuns(signal?: AbortSignal): Promise<PatrolRun[]>;
 }
 
@@ -53,6 +54,7 @@ function mapBackendStatusToPatrolStatus(status: string): PatrolRun['status'] {
       return 'interrupted';
     case 'FAILED':
     case 'BLOCKED':
+    case 'CANCELLED':
     default:
       return 'failed';
   }
@@ -82,6 +84,16 @@ export function getConfiguredSourceRepoUrl(): string {
   return SOURCE_REPO_URL;
 }
 
+let runtimeApiToken = '';
+
+export function setRuntimeApiToken(token: string): void {
+  runtimeApiToken = token.trim();
+}
+
+export function hasRuntimeApiToken(): boolean {
+  return runtimeApiToken.length > 0;
+}
+
 class HttpPatrolApiService implements PatrolApiService {
   private ensureBaseUrl(): string {
     if (!API_BASE_URL) {
@@ -90,6 +102,21 @@ class HttpPatrolApiService implements PatrolApiService {
       );
     }
     return API_BASE_URL;
+  }
+
+  private getAuthHeaders(): Record<string, string> {
+    if (!runtimeApiToken) {
+      throw new Error('API access token is required. Enter your backend access token to continue.');
+    }
+    return {
+      Authorization: `Bearer ${runtimeApiToken}`,
+    };
+  }
+
+  private checkUnauthorized(res: Response): void {
+    if (res.status === 401) {
+      throw new Error('Unauthorized (401): invalid or missing API access token.');
+    }
   }
 
   async getDefaults(): Promise<BackendDefaults> {
@@ -206,10 +233,14 @@ class HttpPatrolApiService implements PatrolApiService {
     const base = this.ensureBaseUrl();
     const res = await fetch(`${base}/api/patrol/runs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...this.getAuthHeaders(),
+      },
       body: JSON.stringify(payload),
       signal,
     });
+    this.checkUnauthorized(res);
     if (!res.ok) {
       const body = await res.json().catch(() => ({ error: 'Failed to start patrol run.' }));
       const msg = (body as { error?: string; message?: string }).error
@@ -223,7 +254,11 @@ class HttpPatrolApiService implements PatrolApiService {
 
   async getRunStatus(runId: string, signal?: AbortSignal): Promise<BackendRunStatus> {
     const base = this.ensureBaseUrl();
-    const res = await fetch(`${base}/api/patrol/runs/${encodeURIComponent(runId)}`, { signal });
+    const res = await fetch(`${base}/api/patrol/runs/${encodeURIComponent(runId)}`, {
+      headers: this.getAuthHeaders(),
+      signal,
+    });
+    this.checkUnauthorized(res);
     if (!res.ok) {
       throw new Error(`Failed to fetch run status (${res.status}).`);
     }
@@ -233,17 +268,40 @@ class HttpPatrolApiService implements PatrolApiService {
   async getRunResult(runId: string, signal?: AbortSignal): Promise<unknown> {
     const base = this.ensureBaseUrl();
     const res = await fetch(`${base}/api/patrol/runs/${encodeURIComponent(runId)}/result`, {
+      headers: this.getAuthHeaders(),
       signal,
     });
+    this.checkUnauthorized(res);
     if (!res.ok) {
       throw new Error(`Failed to fetch run result (${res.status}).`);
     }
     return res.json();
   }
 
+  async cancelRun(
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<{ runId: string; cancelled: boolean; status: string }> {
+    const base = this.ensureBaseUrl();
+    const res = await fetch(`${base}/api/patrol/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+      headers: this.getAuthHeaders(),
+      signal,
+    });
+    this.checkUnauthorized(res);
+    if (!res.ok) {
+      throw new Error(`Failed to cancel run (${res.status}).`);
+    }
+    return res.json() as Promise<{ runId: string; cancelled: boolean; status: string }>;
+  }
+
   async getPreviousRuns(signal?: AbortSignal): Promise<PatrolRun[]> {
     const base = this.ensureBaseUrl();
-    const res = await fetch(`${base}/api/patrol/runs`, { signal });
+    const res = await fetch(`${base}/api/patrol/runs`, {
+      headers: this.getAuthHeaders(),
+      signal,
+    });
+    this.checkUnauthorized(res);
     if (!res.ok) {
       throw new Error(`Failed to load previous runs (${res.status}).`);
     }
