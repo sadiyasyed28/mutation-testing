@@ -1,100 +1,129 @@
-# Night Patrol
+# 🌙 Night Patrol
 
-Night Patrol is an automated **mutation testing** system.
+**Your tests pass. But would they catch a bug?**
 
-Normal tests check whether your code runs without failing. **Mutation testing** goes one step further: it intentionally introduces tiny bugs (called **mutants**), such as changing `<` to `<=`, and checks whether your tests catch them.
+Night Patrol is an AI-assisted mutation-testing workbench that checks whether a project's tests actually detect defects. It introduces small, controlled code changes, finds mutations that survive, helps generate targeted tests with AI agents, and verifies every candidate in an isolated Docker sandbox.
 
-- If a test **fails** on the mutated code, the mutant is **killed** (good — your test caught the bug).
-- If all tests **pass** on the mutated code, the mutant **survived** (your test suite missed the bug).
+It also saves run state and checkpoints, so interrupted work can be identified and resumed instead of silently starting over.
 
-Night Patrol finds surviving mutants automatically, asks an AI model (via the **Tirion CLI**) to write a new test for each survivor, verifies that test inside a locked-down **Docker sandbox**, and saves the full evidence to **SQLite**.
+> **The idea:** don't just ask whether your tests pass. Ask whether they would notice when your code is wrong.
+
+<p align="center">
+  <strong>Mutation testing · AI agents · Verified tests · Crash recovery</strong>
+</p>
 
 ---
 
-## How a Run Works (Step by Step)
+## 🎬 Demo
+
+**3-minute demo video:** _Recording in progress — the link will be added here._
+
+The demo will show a real patrol report, the agent workflow, and the recorded interruption/recovery evidence. No simulated success screens or fabricated run data.
+
+## Why Night Patrol?
+
+A passing test suite can still miss important bugs. Mutation testing checks the strength of those tests by making tiny changes—called *mutants*—and running the tests against the changed code.
+
+- **Killed mutant:** a test fails on the changed code. Good: the suite detected the change.
+- **Survived mutant:** the tests still pass. The suite may have missed a defect.
+- **Verified candidate:** an AI-generated test is accepted only after it passes on the original code, fails on the mutant, and passes again during regression verification.
+
+Night Patrol connects that loop to specialized agents, Tirion, Stryker, Docker isolation, persistent run history, and checkpoint-based recovery.
+
+## The workflow
 
 ```mermaid
-flowchart LR
-  User["User / Frontend"] --> API["HTTP API (server.ts)"]
-  API --> Prep["Docker Repo Prep (npm ci)"]
-  Prep --> Stryker["Stryker in Docker"]
-  Stryker --> Planner["Planner Agent"]
-  Planner --> Writer["Test Writer + Tirion (Groq)"]
-  Writer --> Verifier["Verifier + Docker Sandbox"]
-  Verifier --> DB["SQLite Store + Checkpoints"]
+flowchart TD
+    A["Choose a repository"] --> B["Prepare dependencies in Docker"]
+    B --> C["Stryker creates controlled mutants"]
+    C --> D["Planner prioritizes the work"]
+    D --> E["Test Writer + Tirion propose a test"]
+    E --> F["Verifier runs baseline → mutant → regression"]
+    F --> G{"Does the candidate prove the mutant is caught?"}
+    G -->|Yes| H["Accept candidate"]
+    G -->|No| I["Reject candidate"]
+    H --> J["Persist evidence and checkpoint"]
+    I --> J
+    J --> K["Report results / resume after interruption"]
 ```
 
-1. **Start a run:** You send a repository URL, branch, and execution budget to `POST /api/patrol/runs`.
-2. **Prepare dependencies:** Night Patrol clones the repo and runs `npm ci --ignore-scripts` inside a Docker container using a named volume (`node_modules` never touches your host OS).
-3. **Run Stryker:** Stryker mutates the target file inside Docker and records which mutants were **killed** and which **survived**.
-4. **Plan & prioritize:** The **Planner** chooses which module to focus on using repository metadata (and an optional SonarQube snapshot if available).
-5. **Generate candidate tests:** For each surviving mutant, the **Test Writer** calls the **Tirion CLI** (configured for Groq `openai/gpt-oss-120b`) to generate a targeted Vitest test.
-6. **Verify in isolation:** The **Verifier** runs every generated test inside a Docker container with `--network=none` in three stages:
-   - **Baseline** (original code) — must **pass**.
-   - **Mutant** (mutated code) — must **fail** (proving the test kills the mutant).
-   - **Regression** (original code) — must **pass**.
-7. **Save results:** Every candidate test, Tirion session ID, stdout, stderr, test count, and final decision is stored in SQLite.
+### Meet the agents
 
----
+| Agent / component | Responsibility |
+|---|---|
+| **Planner** | Selects and ranks modules for focused testing. |
+| **Mutator** | Coordinates mutation testing through Stryker. |
+| **Test Writer** | Uses Tirion to propose a focused test for a surviving mutant. |
+| **Verifier** | Checks the candidate against original code, mutated code, and original code again. |
+| **Omega workflow** | Coordinates checkpointed execution so completed work is not blindly repeated. |
 
-## What Each Component Does
+**Tirion** provides the agent execution layer. **Stryker** supplies mutation testing. **Docker** isolates dependency preparation and candidate-test execution. **SQLite** stores run state and evidence.
 
-| Component | File | Job |
-|---|---|---|
-| **Planner Agent** | `src/agents/planner.ts` | Picks and ranks target modules for testing. |
-| **Mutator Agent / Stryker** | `src/agents/mutator.ts`, `src/adapters/stryker.ts`, `src/sandbox/docker-stryker.ts` | Creates controlled code mutations and measures killed vs. survived mutants. |
-| **Test Writer Agent** | `src/agents/test-writer.ts` | Builds the request for each surviving mutant and validates the returned test candidate. |
-| **Tirion Adapter** | `src/adapters/tirion.ts` | Runs the `tirion` CLI (using `--no-subagents --deny-tool "*"` to fit Groq's free-tier 8,000 TPM limit), extracts code, captures `session_id`, and redacts secrets. |
-| **Verifier Agent** | `src/agents/verifier.ts` | Enforces the strict baseline → mutant → regression check. Undetected mutants are marked `MUTANT_NOT_KILLED` (`REJECTED`), never `ACCEPTED`. |
-| **Docker Sandbox** | `src/sandbox/docker-sandbox.ts` | Runs tests inside `node:22-alpine` with `--network=none`, `--cap-drop=ALL`, and read-only `node_modules`. |
-| **Omega Workflow** | `src/orchestrator/omega-workflow.ts` | Writes atomic checkpoints so completed modules are never repeated after a crash or restart. |
+## A real result
 
----
+A verified end-to-end patrol completed with the following results:
 
-## Checkpoints, Heartbeats, and Crash Recovery
+| Measure | Recorded result |
+|---|---:|
+| Mutants examined | 20 |
+| Mutants killed | 15 |
+| Mutants survived | 5 |
+| Mutation score | **75%** |
+| Candidate tests accepted | 4 |
+| Candidate tests rejected | 1 |
 
-- **Checkpoints:** Every run gets its own checkpoint file (`data/checkpoints/<runId>.json`) and a `checkpoint_json` column in SQLite (`data/patrol-runs.sqlite`).
-- **Heartbeats:** While a run is `RUNNING`, the server updates `last_heartbeat_at` in SQLite every 30 seconds by default and stops as soon as the run completes, fails, or is cancelled.
-- **Interruption detection:** If the backend restarts while a run was `RUNNING`, that run is automatically marked `INTERRUPTED` (it is never silently rerun).
-- **Resume:** Calling `POST /api/patrol/runs/:runId/resume` restarts the same `runId` from its saved checkpoint without repeating completed modules.
+The rejected candidate failed baseline verification. Night Patrol did not mark it as a success.
 
----
+**Run ID:** `d84028e7-5c53-4fd5-9104-ddbdf0307d3e`
 
-## Prerequisites
+## Recovery is part of the product
 
-- **Node.js** `>=22.18.0`
-- **Docker Engine** (with `node:22-alpine` available)
-- **Git**
-- **Tirion CLI** (`tirion`) with a configured provider key (for example: `tirion auth set groq`)
+Long-running automation should not lose its place when a process stops.
 
----
+Night Patrol records checkpoints and heartbeats. If the backend restarts during an active run, the run is marked `INTERRUPTED`. The resume endpoint continues the same run from its saved checkpoint.
 
-## Environment Variables
+A real recovery exercise was completed:
 
-Set these in your terminal before starting the server. Never commit tokens or `.env` files.
+- Run ID: `172ac7f1-226c-4770-876e-be0f34c6dc59`
+- The backend was stopped during execution and restarted.
+- The original run was marked `INTERRUPTED`.
+- The same run was resumed; a duplicate resume request was rejected.
+- The run subsequently reached `COMPLETED`, with no recorded errors.
+- The persisted run reported a 75% mutation score (15 killed out of 20).
 
-| Variable | Example | Description |
-|---|---|---|
-| `PORT` | `4100` | Port for the HTTP API (`1–65535`). |
-| `PATROL_API_TOKEN` | *(secret, 16+ chars)* | Bearer token required for all `/api/patrol/*` routes. |
-| `CORS_ORIGIN` | `http://localhost:5173` | Comma-separated allowed browser origins. |
-| `MAX_CONCURRENT_RUNS` | `1` | Maximum active patrols at one time. |
-| `TIRION_PROVIDER` | `groq` | Tirion provider profile name. |
-| `TIRION_MODEL` | `openai/gpt-oss-120b` | Model ID to use with Tirion. |
-| `TIRION_NO_SUBAGENTS` | `true` | Disables subagent tools to reduce prompt size. |
-| `TIRION_DENY_TOOLS` | `*` | Disables tool schemas so requests stay under Groq's 8,000 TPM limit. |
+See [HACKATHON_EVIDENCE.md](HACKATHON_EVIDENCE.md) for the evidence summary and verification links.
 
----
+## Quick start
 
-## Setup & Running Locally
+### Requirements
 
-### Start the Backend (Windows PowerShell)
+- Node.js **22.18 or newer**
+- Docker Engine running
+- Git
+- Tirion CLI installed and authenticated with a supported provider
+- A backend API token you create locally (at least 16 characters)
 
-```powershell
+### 1. Get the code
+
+```bash
+git clone https://github.com/sadiyasyed28/mutation-testing.git
+cd mutation-testing
+```
+
+### 2. Install and build the backend
+
+```bash
 npm ci
 npm run build
+```
 
-$env:PATROL_API_TOKEN = Read-Host "Enter PATROL_API_TOKEN (16+ chars)" -MaskInput
+### 3. Configure and start the backend
+
+In **PowerShell**, set the runtime configuration. Choose your own token; do not paste it into source code or commit it.
+
+```powershell
+$env:PATROL_API_TOKEN = Read-Host "Create a PATROL_API_TOKEN (16+ characters)" -MaskInput
+$env:PORT = "4100"
 $env:CORS_ORIGIN = "http://localhost:5173"
 $env:MAX_CONCURRENT_RUNS = "1"
 $env:TIRION_PROVIDER = "groq"
@@ -105,96 +134,116 @@ $env:TIRION_DENY_TOOLS = "*"
 node dist/api/main.js
 ```
 
-The API listens on `http://127.0.0.1:4100`.
+Keep this terminal running. The API listens on `http://127.0.0.1:4100`.
 
-### Start the Frontend (separate branch `feat/frontend` / `main/frontend`)
+Tirion must already be installed and authenticated in your environment. Provider credentials stay in your local Tirion configuration; never commit them.
+
+### 4. Install and start the frontend
+
+Open a **second terminal** from the repository root:
 
 ```powershell
 cd frontend
 npm ci
 $env:VITE_API_BASE_URL = "http://127.0.0.1:4100"
-npm run dev -- --port 5173
+npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
-Open `http://localhost:5173` and enter your `PATROL_API_TOKEN` when prompted (the token is kept in memory, or `sessionStorage` only if you opt in — never `localStorage` or cookies).
+Open **http://127.0.0.1:5173**. When prompted, enter the same backend token you configured in the first terminal.
 
----
+The frontend keeps the token in memory by default. If you explicitly choose to remember it for the session, it uses session storage—not local storage or cookies.
 
-## API Endpoints
+### 5. Check the backend
 
-All `/api/patrol/*` routes require `Authorization: Bearer <PATROL_API_TOKEN>`. Health routes are public.
-
-| Method & Path | Purpose |
-|---|---|
-| `GET /health` | Public health check (`200 { "status": "ok", "timestamp": "..." }`). |
-| `GET /api/health` | Same public health check. |
-| `POST /api/patrol/runs` | Start a new patrol (`202 Accepted` with `runId`). |
-| `GET /api/patrol/runs` | List persisted runs. |
-| `GET /api/patrol/runs/:runId` | Get run status, stage, and error message (if any). |
-| `GET /api/patrol/runs/:runId/result` | Get the full `PatrolReport` with per-mutant evidence. |
-| `POST /api/patrol/runs/:runId/cancel` | Cancel an active run (`CANCELLED`). |
-| `POST /api/patrol/runs/:runId/resume` | Resume an `INTERRUPTED` run from its saved checkpoint. |
-
-### Example Request: Start a Patrol
+In a third terminal:
 
 ```powershell
-$headers = @{
-  Authorization = "Bearer $env:PATROL_API_TOKEN"
-  "Content-Type" = "application/json"
-}
-$body = @{
-  repositoryUrl = "https://github.com/sadiyasyed28/mutation-testing.git"
-  branch = "feature/core-engine"
-  executionBudget = "30m"
-} | ConvertTo-Json
-
-Invoke-RestMethod -Uri "http://127.0.0.1:4100/api/patrol/runs" -Method Post -Headers $headers -Body $body
+Invoke-RestMethod http://127.0.0.1:4100/health
 ```
 
----
+You should receive a healthy status response. Then use the frontend to configure a repository and start a patrol.
 
-## Running Tests
+> **Important:** A real patrol needs Docker and a working Tirion provider configuration. If either is unavailable, fix that prerequisite rather than treating a UI preview or fixture as a real backend run.
 
-```powershell
-# Compile TypeScript
+## Run the tests
+
+The same non-live test scope used by the repository's GitHub Actions backend job:
+
+```bash
+npm ci
 npm run build
-
-# Run unit and integration tests (excluding the live Tirion API test)
-npx vitest run --exclude test/tirion.adapter.integration.test.ts
+npx vitest run --exclude "frontend/**" --exclude test/tirion.adapter.integration.test.ts --exclude test/docker-sandbox.integration.test.ts --exclude test/patrol.e2e.integration.test.ts
 ```
 
----
+Frontend checks:
 
-## Repository Structure
+```bash
+cd frontend
+npm ci
+npm test
+npx tsc -p tsconfig.app.json --noEmit
+npm run build
+```
+
+The live Tirion, Docker sandbox, and end-to-end integration tests are excluded from the standard backend CI job because they require their corresponding local services and configuration.
+
+## Security and reliability
+
+- Candidate tests run in Docker with network access disabled and restricted container capabilities.
+- The API protects patrol routes with Bearer-token authentication.
+- The backend applies CORS allowlisting, request-size limits, rate limiting, and a single-run concurrency limit by default.
+- Secrets and local environment files are excluded from version control.
+- Run history and checkpoints are persisted locally in SQLite and checkpoint files.
+
+Do not expose your API token in screenshots, terminal recordings, browser URLs, commits, or public logs.
+
+## Project map
 
 ```text
 src/
-  adapters/       # Stryker, Tirion CLI, SonarQube, and GitHub adapters
-  agents/         # Planner, Mutator, Test Writer, Verifier, and PR agents
-  api/            # HTTP server, contracts, SQLite store, Git inspector, repo adapter
-  orchestrator/   # runNightPatrol(), handoff pipeline, Omega checkpoint workflow
-  sandbox/        # Docker repo prep, containerized Stryker, DockerSandboxRunner
-test/             # Unit, integration, and E2E tests
-fixtures/         # Small pricing fixture used for deterministic verification
-docs/             # Additional adapter and API contract documentation
+  adapters/       Stryker, Tirion, SonarQube, and GitHub integrations
+  agents/         Planner, Mutator, Test Writer, Verifier, and PR agents
+  api/            HTTP API, request contracts, Git inspection, SQLite store
+  orchestrator/   Patrol orchestration, handoff, Omega checkpoint workflow
+  sandbox/        Docker dependency preparation and isolated test execution
+frontend/
+  src/components/ Dashboard, run setup, execution evidence, Morning Report
+  src/services/   Backend API client and report mapping
+test/             Unit, API, agent, adapter, and integration tests
+fixtures/         Small deterministic pricing fixture
+docs/             API contract and component/integration documentation
 ```
 
----
+## Current verification status
 
-## Verified Status & Known Limitations
+- **Latest main commit:** `aaf22fabcb80b679a93e6dd9069d6bfa04084ad8`
+- **GitHub Actions:** backend build/tests and frontend build/tests passed on that commit.
+- **SonarQube Cloud Quality Gate:** **PASSED** on `main` at the same commit.
+  - New-code coverage: **86.8%** (80% required)
+  - New-code duplication: **0.0%** (3% maximum)
+  - Reliability, security, and maintainability ratings: **A**
+  - Security hotspots reviewed: **100%**
+- **Backend coverage run reported for the analysis:** 239/239 tests passed; line coverage 86.35%.
 
-- **Verified Real End-to-End Patrol (`d84028e7-5c53-4fd5-9104-dbbdf0307d3e`):**
-  - Status: `COMPLETED` (`306.9s`), API and SQLite records match.
-  - Stryker mutation score: **`75%`** (`20` total, `15` killed, `5` survived).
-  - Candidates: **`4` `ACCEPTED`** (`5`, `8`, `12`, `15`), **`1` `REJECTED`** (`7`, `REJECTED_BASELINE_FAILURE`).
-  - Docker cleanup: `0` remaining containers, `0` remaining `night-patrol-nm-*` volumes.
-- **SonarQube Cloud (`main` @ `4d70c28`):** Quality Gate **`OK`** (`bugs: 0`, `vulnerabilities: 2`, `code_smells: 5`, `security_hotspots: 0`, `duplicated_lines_density: 2.0%`, `coverage: 0.0%`).
-- **Six-hour unattended run:** **Not yet completed** as a genuine 6-hour wall-clock run. Checkpointing, live heartbeats, and resume are implemented and covered by automated tests.
-- **LLM non-determinism:** Generated tests can occasionally fail baseline assertions and are correctly rejected by the verifier.
-- **SonarQube snapshot:** Optional in the planner; when unavailable, ranking falls back to module metadata with a warning.
+The Quality Gate is a SonarQube Cloud result, not a GitHub Actions artifact. See the [SonarQube main-branch dashboard](https://sonarcloud.io/dashboard?id=sadiyasyed28_mutation-testing&branch=main).
 
----
+### Honest remaining work
+
+- The official **six-hour unattended run** has not yet been completed. Checkpointing and recovery have been implemented and exercised, but that is not a substitute for six continuous hours of unattended execution.
+- The **three-minute demo video** is being recorded; its link will be added above.
+- Hackathon feedback and final submission steps must be completed through the organizer's submission flow.
+
+We prefer a clearly stated limitation over a claim we cannot prove.
+
+## Useful links
+
+- [Source code](https://github.com/sadiyasyed28/mutation-testing)
+- [Issues](https://github.com/sadiyasyed28/mutation-testing/issues)
+- [SonarQube Cloud — main branch](https://sonarcloud.io/dashboard?id=sadiyasyed28_mutation-testing&branch=main)
+- [Hackathon evidence](HACKATHON_EVIDENCE.md)
+- [Three-minute demo script](DEMO_SCRIPT.md)
+- [Submission checklist](SUBMISSION_CHECKLIST.md)
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
