@@ -475,6 +475,7 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
       activeReservations += 1;
       const controller = new AbortController();
       activeControllers.set(runId, controller);
+      startHeartbeat(runId);
       const ts = now();
       store.updateRun(runId, {
         status: 'RUNNING',
@@ -511,6 +512,7 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
           });
         })
         .finally(() => {
+          stopHeartbeat(runId);
           activeControllers.delete(runId);
           activeReservations = Math.max(0, activeReservations - 1);
         });
