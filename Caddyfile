@@ -1,0 +1,4 @@
+# Replace api.example.com with your actual backend domain.
+api.example.com {
+    reverse_proxy 127.0.0.1:4100
+}
