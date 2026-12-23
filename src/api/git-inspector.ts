@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,9 +37,23 @@ const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs|cjs)$/i;
 const TEST_OR_DECL_RE = /(\.test\.|\.spec\.|\.d\.ts$)/i;
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', 'reports']);
 
+const FIXED_GIT_PATHS =
+  process.platform === 'win32'
+    ? ['C:\\Program Files\\Git\\cmd\\git.exe', 'C:\\Program Files (x86)\\Git\\cmd\\git.exe']
+    : ['/usr/bin/git', '/usr/local/bin/git', '/bin/git'];
+
+function resolveGitExecutable(): string {
+  for (const candidate of FIXED_GIT_PATHS) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return 'git';
+}
+
 export const defaultGitRunner: GitCommandRunner = (args, timeoutMs) => {
   return new Promise<GitCommandResult>((resolve) => {
-    const child = spawn('git', args, {
+    const child = spawn(resolveGitExecutable(), args, {
       shell: false,
       stdio: ['ignore', 'ignore', 'pipe'],
       env: {

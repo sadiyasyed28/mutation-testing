@@ -18,6 +18,7 @@ import {
   runMutationToVerificationHandoff,
   type HandoffPipelineResult,
 } from './handoff.js';
+import { runCheckpointedWorkflow, type WorkflowRunResult } from './omega-workflow.js';
 
 export type PatrolRunStatus = 'COMPLETED' | 'PARTIAL' | 'FAILED' | 'BLOCKED';
 
@@ -34,6 +35,7 @@ export interface PatrolRequest {
   sandboxConfig: SandboxConfig;
   existingTestContext?: string;
   skipMutantIds?: string[];
+  checkpointPath?: string;
 }
 
 export interface PatrolDeps {
@@ -77,6 +79,7 @@ export interface PatrolReport {
   };
   warnings: string[];
   errors: string[];
+  checkpoint?: WorkflowRunResult;
 }
 
 function derivePatrolStatus(
@@ -258,6 +261,32 @@ export async function runNightPatrol(
     const completedMs = now();
     const status = derivePatrolStatus(mutationResult, handoff);
 
+    let checkpoint: WorkflowRunResult | undefined;
+    if (request.checkpointPath) {
+      checkpoint = await runCheckpointedWorkflow({
+        runId: request.runId,
+        moduleIds: [request.moduleId],
+        checkpointPath: request.checkpointPath,
+        signal: deps.signal,
+        handlers: {
+          mutate: async () => ({
+            ok: mutationResult.status === 'COMPLETED',
+            ...(mutationResult.status !== 'COMPLETED' ? { error: `Mutation status: ${mutationResult.status}` } : {}),
+          }),
+          writeTests: async () => ({
+            ok: handoff.failed === 0 && handoff.blocked === 0,
+            ...(handoff.failed > 0 || handoff.blocked > 0
+              ? { error: `${handoff.failed} failed, ${handoff.blocked} blocked` }
+              : {}),
+          }),
+          verify: async () => ({
+            accepted: handoff.accepted > 0,
+            ...(handoff.accepted === 0 ? { error: 'No candidates accepted' } : {}),
+          }),
+        },
+      });
+    }
+
     return {
       runId: request.runId,
       status,
@@ -278,6 +307,7 @@ export async function runNightPatrol(
       },
       warnings,
       errors,
+      ...(checkpoint ? { checkpoint } : {}),
     };
   } finally {
     if (nodeModulesVolume) {

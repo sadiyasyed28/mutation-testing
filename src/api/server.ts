@@ -1,5 +1,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { redactSecrets } from '../agents/verifier.js';
 import {
   runNightPatrol,
@@ -28,6 +30,7 @@ export interface PatrolApiDeps {
   maxBodyBytes?: number;
   rateLimitMaxRequests?: number;
   rateLimitWindowMs?: number;
+  heartbeatIntervalMs?: number;
   repositoryInspector?: RepositoryInspector;
   patrolDeps?: PatrolDeps;
   runPatrol?: (request: PatrolRequest, deps?: PatrolDeps) => Promise<PatrolReport>;
@@ -168,10 +171,41 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
   const maxBodyBytes = deps.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const rateLimitMax = deps.rateLimitMaxRequests ?? DEFAULT_RATE_LIMIT_MAX;
   const rateLimitWindowMs = deps.rateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS;
+  const heartbeatIntervalMs = deps.heartbeatIntervalMs ?? 30_000;
 
   const activeControllers = new Map<string, AbortController>();
+  const activeHeartbeats = new Map<string, ReturnType<typeof setInterval>>();
   const rateBuckets = new Map<string, number[]>();
   let activeReservations = 0;
+
+  const startHeartbeat = (runId: string): void => {
+    const existing = activeHeartbeats.get(runId);
+    if (existing) clearInterval(existing);
+    const timer = setInterval(() => {
+      if (store.getRun(runId)?.status !== 'RUNNING') {
+        clearInterval(timer);
+        activeHeartbeats.delete(runId);
+        return;
+      }
+      const ts = now();
+      store.updateRun(runId, {
+        status: 'RUNNING',
+        stage: 'running',
+        lastHeartbeatAt: ts,
+        updatedAt: ts,
+      });
+    }, heartbeatIntervalMs);
+    timer.unref?.();
+    activeHeartbeats.set(runId, timer);
+  };
+
+  const stopHeartbeat = (runId: string): void => {
+    const timer = activeHeartbeats.get(runId);
+    if (timer) {
+      clearInterval(timer);
+      activeHeartbeats.delete(runId);
+    }
+  };
 
   const isRateLimited = (clientKey: string): boolean => {
     const ts = Date.now();
@@ -279,6 +313,14 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
         if (store.hasRun(runId)) {
           runId = `${runId}-${randomUUID().slice(0, 8)}`;
         }
+        const checkpointBaseDir =
+          deps.dbPath && deps.dbPath !== ':memory:'
+            ? path.join(path.dirname(deps.dbPath), 'checkpoints')
+            : path.join(os.tmpdir(), 'night-patrol-checkpoints');
+        preparedRequest = {
+          ...preparedRequest,
+          checkpointPath: preparedRequest.checkpointPath ?? path.join(checkpointBaseDir, `${runId}.json`),
+        };
 
         const createdAt = now();
         const entry: StoredPatrolRun = {
@@ -306,6 +348,7 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
         // Start asynchronously; do not block the HTTP response.
         const controller = new AbortController();
         activeControllers.set(runId, controller);
+        startHeartbeat(runId);
         const fullRequest: PatrolRequest = { ...preparedRequest, runId };
         Promise.resolve()
           .then(() =>
@@ -319,6 +362,8 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
               status: report.status,
               stage: report.status === 'FAILED' ? 'failed' : 'completed',
               report,
+              ...(report.checkpoint ? { checkpointJson: JSON.stringify(report.checkpoint) } : {}),
+              lastHeartbeatAt: now(),
               updatedAt: now(),
             });
           })
@@ -334,6 +379,7 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
             });
           })
           .finally(() => {
+            stopHeartbeat(runId);
             activeControllers.delete(runId);
             activeReservations = Math.max(0, activeReservations - 1);
             if (isManagedWorkspace) {
@@ -394,6 +440,90 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
       return;
     }
 
+    // POST /api/patrol/runs/:runId/resume
+    const resumeMatch = pathname.match(/^\/api\/patrol\/runs\/([^/]+)\/resume$/);
+    if (method === 'POST' && resumeMatch) {
+      const runId = decodeURIComponent(resumeMatch[1]!);
+      const entry = store.getRun(runId);
+      if (!entry) {
+        sendJson(res, 404, { error: `Unknown run ID: ${runId}` });
+        return;
+      }
+      if (entry.status !== 'INTERRUPTED' || activeControllers.has(runId)) {
+        sendJson(res, 409, {
+          runId,
+          resumed: false,
+          status: entry.status,
+          error: `Only INTERRUPTED runs can be resumed (current status: ${entry.status})`,
+        });
+        return;
+      }
+      if (!entry.request) {
+        sendJson(res, 409, {
+          runId,
+          resumed: false,
+          status: entry.status,
+          error: 'Interrupted run has no persisted request to resume',
+        });
+        return;
+      }
+      if (activeReservations >= maxConcurrentRuns) {
+        sendJson(res, 429, { error: `Maximum concurrent runs (${maxConcurrentRuns}) reached` });
+        return;
+      }
+
+      activeReservations += 1;
+      const controller = new AbortController();
+      activeControllers.set(runId, controller);
+      const ts = now();
+      store.updateRun(runId, {
+        status: 'RUNNING',
+        stage: 'running',
+        lastHeartbeatAt: ts,
+        updatedAt: ts,
+      });
+
+      const fullRequest: PatrolRequest = { ...entry.request, runId };
+      Promise.resolve()
+        .then(() => runPatrol(fullRequest, { ...deps.patrolDeps, signal: controller.signal }))
+        .then((report) => {
+          if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
+            return;
+          }
+          store.updateRun(runId, {
+            status: report.status,
+            stage: report.status === 'FAILED' ? 'failed' : 'completed',
+            report,
+            ...(report.checkpoint ? { checkpointJson: JSON.stringify(report.checkpoint) } : {}),
+            lastHeartbeatAt: now(),
+            updatedAt: now(),
+          });
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
+            return;
+          }
+          store.updateRun(runId, {
+            status: 'FAILED',
+            stage: 'failed',
+            errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
+            updatedAt: now(),
+          });
+        })
+        .finally(() => {
+          activeControllers.delete(runId);
+          activeReservations = Math.max(0, activeReservations - 1);
+        });
+
+      sendJson(res, 202, {
+        runId,
+        status: 'RUNNING',
+        stage: 'running',
+        resumed: true,
+      });
+      return;
+    }
+
     // POST /api/patrol/runs/:runId/cancel
     const cancelMatch = pathname.match(/^\/api\/patrol\/runs\/([^/]+)\/cancel$/);
     if (method === 'POST' && cancelMatch) {
@@ -423,6 +553,7 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
       }
 
       const controller = activeControllers.get(runId);
+      stopHeartbeat(runId);
       controller?.abort();
       activeControllers.delete(runId);
       store.updateRun(runId, {

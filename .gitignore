@@ -2,6 +2,12 @@ node_modules/
 dist/
 reports/
 .stryker-tmp/
+.scannerwork/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+stryker.patrol.config.json
 .env
 .env.*
 *.log

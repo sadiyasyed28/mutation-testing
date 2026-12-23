@@ -17,6 +17,8 @@ export interface StoredPatrolRun {
   request?: Omit<PatrolRequest, 'runId'>;
   report?: PatrolReport;
   errorMessage?: string;
+  checkpointJson?: string;
+  lastHeartbeatAt?: string;
 }
 
 export class PatrolRunStore {
@@ -41,9 +43,19 @@ export class PatrolRunStore {
         updated_at TEXT NOT NULL,
         request_json TEXT,
         report_json TEXT,
-        error_message TEXT
+        error_message TEXT,
+        checkpoint_json TEXT,
+        last_heartbeat_at TEXT
       );
     `);
+    const cols = this.db.prepare(`PRAGMA table_info(patrol_runs)`).all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has('checkpoint_json')) {
+      this.db.exec(`ALTER TABLE patrol_runs ADD COLUMN checkpoint_json TEXT`);
+    }
+    if (!names.has('last_heartbeat_at')) {
+      this.db.exec(`ALTER TABLE patrol_runs ADD COLUMN last_heartbeat_at TEXT`);
+    }
   }
 
   markInterruptedRuns(updatedAt = new Date().toISOString()): number {
@@ -86,6 +98,8 @@ export class PatrolRunStore {
       updatedAt: string;
       report?: PatrolReport;
       errorMessage?: string;
+      checkpointJson?: string;
+      lastHeartbeatAt?: string;
     }
   ): void {
     const stmt = this.db.prepare(`
@@ -94,7 +108,9 @@ export class PatrolRunStore {
           stage = ?,
           updated_at = ?,
           report_json = COALESCE(?, report_json),
-          error_message = COALESCE(?, error_message)
+          error_message = COALESCE(?, error_message),
+          checkpoint_json = COALESCE(?, checkpoint_json),
+          last_heartbeat_at = COALESCE(?, last_heartbeat_at)
       WHERE run_id = ?
     `);
     stmt.run(
@@ -103,6 +119,8 @@ export class PatrolRunStore {
       patch.updatedAt,
       patch.report ? JSON.stringify(patch.report) : null,
       patch.errorMessage ? redactSecrets(patch.errorMessage) : null,
+      patch.checkpointJson ?? null,
+      patch.lastHeartbeatAt ?? null,
       runId
     );
   }
@@ -111,6 +129,8 @@ export class PatrolRunStore {
     const requestJson = typeof row.request_json === 'string' ? row.request_json : null;
     const reportJson = typeof row.report_json === 'string' ? row.report_json : null;
     const errorMessage = typeof row.error_message === 'string' ? row.error_message : undefined;
+    const checkpointJson = typeof row.checkpoint_json === 'string' ? row.checkpoint_json : undefined;
+    const lastHeartbeatAt = typeof row.last_heartbeat_at === 'string' ? row.last_heartbeat_at : undefined;
     return {
       runId: String(row.run_id),
       moduleId: String(row.module_id),
@@ -121,6 +141,8 @@ export class PatrolRunStore {
       ...(requestJson ? { request: JSON.parse(requestJson) as Omit<PatrolRequest, 'runId'> } : {}),
       ...(reportJson ? { report: JSON.parse(reportJson) as PatrolReport } : {}),
       ...(errorMessage ? { errorMessage } : {}),
+      ...(checkpointJson ? { checkpointJson } : {}),
+      ...(lastHeartbeatAt ? { lastHeartbeatAt } : {}),
     };
   }
 
