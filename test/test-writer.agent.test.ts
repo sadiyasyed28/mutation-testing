@@ -406,6 +406,7 @@ describe('Test Writer Agent', () => {
     expect(req.mutantId).toBe('m-42');
     expect(req.additionalInstructions).toContain('vitest');
     expect(req.additionalInstructions).toContain('test/discount.test.ts');
+    expect(req.additionalInstructions).toContain('Do not explore the repository');
   });
 
   it('17. handles empty survivor input cleanly', async () => {

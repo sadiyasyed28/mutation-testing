@@ -77,7 +77,8 @@ export interface ExecutionResult {
 export type StrykerExecutor = (
   modulePath: string,
   timeBudgetMs: number,
-  reportPath: string
+  reportPath: string,
+  configFile?: string
 ) => Promise<ExecutionResult>;
 
 export interface StrykerAdapterDeps {
@@ -89,6 +90,7 @@ export interface StrykerAdapterDeps {
   terminateProcess?: (child: ChildProcess) => void;
   now?: () => number;
   reportRelativePath?: string;
+  configFile?: string;
 }
 
 export function calculateMutationScore(
@@ -236,11 +238,16 @@ export function defaultTerminateProcess(child: ChildProcess): void {
 export const defaultStrykerExecutor: StrykerExecutor = async (
   modulePath: string,
   timeBudgetMs: number,
-  _reportPath: string
+  _reportPath: string,
+  configFile?: string
 ): Promise<ExecutionResult> => {
   return new Promise<ExecutionResult>((resolve) => {
     const strykerBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-    const child = spawn(strykerBin, ['stryker', 'run'], {
+    const args = ['stryker', 'run'];
+    if (configFile) {
+      args.push(configFile);
+    }
+    const child = spawn(strykerBin, args, {
       cwd: modulePath,
       shell: process.platform === 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -330,7 +337,7 @@ export async function runMutation(
 
   let execResult: ExecutionResult;
   try {
-    execResult = await execute(modulePath, timeBudget, reportPath);
+    execResult = await execute(modulePath, timeBudget, reportPath, deps.configFile);
   } catch (err) {
     const durationMs = now() - startedAt;
     if (!deps.reportRelativePath) {

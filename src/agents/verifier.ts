@@ -8,6 +8,7 @@ export type FailureClassification =
   | 'NONE'
   | 'REJECTED_BASELINE_FAILURE'
   | 'REJECTED_MUTANT_UNDETECTED'
+  | 'MUTANT_NOT_KILLED'
   | 'REJECTED_REGRESSION_FAILURE'
   | 'REJECTED_INVALID_CANDIDATE'
   | 'NEEDS_YOU_MUTANT_NOT_REPRODUCIBLE'
@@ -30,6 +31,13 @@ export interface SandboxConfig {
   existingTestFiles?: string[];
 }
 
+export interface TestCounts {
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+}
+
 export interface TestRunOutcome {
   passed: boolean;
   exitCode: number | null;
@@ -38,6 +46,9 @@ export interface TestRunOutcome {
   importError?: boolean;
   processCrash?: boolean;
   summary: string;
+  stdout?: string;
+  stderr?: string;
+  testCounts?: TestCounts;
   errorMessage?: string;
   durationMs: number;
 }
@@ -351,8 +362,8 @@ export function evaluateVerificationResult(params: {
   if (mutantResult.passed) {
     return {
       status: 'REJECTED',
-      classification: 'REJECTED_MUTANT_UNDETECTED',
-      errorMessage: 'Candidate passed against mutated source (mutant survived)',
+      classification: 'MUTANT_NOT_KILLED',
+      errorMessage: 'Candidate passed against both original and mutated source (mutant not killed)',
     };
   }
 

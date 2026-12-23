@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+import { redactSecrets } from '../agents/verifier.js';
 import { defaultTerminateProcess } from './stryker.js';
 
 export type TirionExecutionStatus = 'COMPLETED' | 'TIMED_OUT' | 'FAILED';
@@ -14,6 +15,13 @@ export interface TirionConfig {
   provider?: string;
   model?: string;
   approvedTestRoot?: string;
+  maxModelRequests?: number;
+  mode?: string;
+  access?: string;
+  promptPermissionMode?: string;
+  ephemeral?: boolean;
+  noSubagents?: boolean;
+  denyTools?: string[];
 }
 
 /**
@@ -35,11 +43,13 @@ export interface GeneratedTestCandidate {
   testFilePath?: string;
   code: string;
   explanation?: string;
+  sessionId?: string;
 }
 
 export interface TirionExecutionResult {
   exitCode: number | null;
   timedOut: boolean;
+  aborted?: boolean;
   signal?: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
@@ -61,12 +71,14 @@ export interface TestGenerationResult {
 export type TirionExecutor = (
   args: string[],
   config: TirionConfig,
-  terminateProcess: (child: ChildProcess) => void
+  terminateProcess: (child: ChildProcess) => void,
+  signal?: AbortSignal
 ) => Promise<TirionExecutionResult>;
 
 export interface TirionAdapterDeps {
   execute?: TirionExecutor;
   terminateProcess?: (child: ChildProcess) => void;
+  signal?: AbortSignal;
   now?: () => number;
 }
 
@@ -90,6 +102,8 @@ export function buildTestGenerationPrompt(request: TestGenerationRequest): strin
     '- Write meaningful assertions that kill the surviving mutant.',
     '- Avoid trivial assertions that only execute the mutated line.',
     '- Avoid unnecessary coupling to internal implementation details.',
+    `- Save/target the candidate test at \`test/night-patrol-${request.mutantId}.test.ts\` and compute relative imports from that exact location (e.g. from \`test/\` to \`${request.mutatedFile}\` is \`../${request.mutatedFile.replace(/\.tsx?$/, '')}\`).`,
+    '- Use pure ASCII characters inside all code and string literals (always ASCII hyphen-minus "-" U+002D; never Unicode hyphens such as U+2011).',
     '- Return complete test code, intended test file path, and a brief explanation of the protected behavior.',
   ];
 
@@ -178,6 +192,36 @@ export function validateGeneratedTests(
   };
 }
 
+const CODE_FENCE_RE = /```(ts|typescript|tsx|js|javascript|jsx|mjs|cjs)?\s*\r?\n([\s\S]*?)```/gi;
+
+function extractExecutableCode(
+  rawText: string
+): { code: string; explanation?: string; error?: string } {
+  const matches = [...rawText.matchAll(CODE_FENCE_RE)];
+  if (matches.length === 0) {
+    return { code: rawText.trim() };
+  }
+
+  let selected = matches[0]!;
+  if (matches.length > 1) {
+    const testBlocks = matches.filter((m) => {
+      const body = m[2] ?? '';
+      return /\b(it|test|describe)\s*\(/.test(body) && /\bexpect\s*\(/.test(body);
+    });
+    if (testBlocks.length !== 1) {
+      return { code: '', error: 'Ambiguous Tirion response: multiple code blocks returned' };
+    }
+    selected = testBlocks[0]!;
+  }
+
+  const code = (selected[2] ?? '').trim();
+  const prose = rawText.replace(selected[0], '').trim();
+  return {
+    code,
+    ...(prose.length > 0 ? { explanation: prose } : {}),
+  };
+}
+
 export function parseTirionResult(
   stdout: string,
   format: TirionOutputFormat = DEFAULT_OUTPUT_FORMAT
@@ -188,9 +232,17 @@ export function parseTirionResult(
   }
 
   if (format === 'text') {
+    const extracted = extractExecutableCode(trimmed);
+    if (extracted.error) {
+      return { candidate: null, error: extracted.error };
+    }
+    if (extracted.code.length === 0) {
+      return { candidate: null, error: 'Tirion produced empty test code' };
+    }
     return {
       candidate: {
-        code: trimmed,
+        code: extracted.code,
+        ...(extracted.explanation ? { explanation: extracted.explanation } : {}),
       },
     };
   }
@@ -207,40 +259,76 @@ export function parseTirionResult(
   }
 
   const record = parsed as Record<string, unknown>;
-  const code =
-    typeof record.code === 'string'
-      ? record.code
-      : typeof record.result === 'string'
-        ? record.result
-        : typeof record.output === 'string'
-          ? record.output
-          : '';
+  const rawCode =
+    typeof record.final_text === 'string'
+      ? record.final_text
+      : typeof record.code === 'string'
+        ? record.code
+        : typeof record.result === 'string'
+          ? record.result
+          : typeof record.output === 'string'
+            ? record.output
+            : '';
 
-  if (code.trim().length === 0) {
+  if (rawCode.trim().length === 0) {
+    return { candidate: null, error: 'Tirion result-json did not contain test code' };
+  }
+
+  const extracted = extractExecutableCode(rawCode);
+  if (extracted.error) {
+    return { candidate: null, error: extracted.error };
+  }
+  if (extracted.code.length === 0) {
     return { candidate: null, error: 'Tirion result-json did not contain test code' };
   }
 
   const testFilePath = typeof record.testFilePath === 'string' ? record.testFilePath : undefined;
-  const explanation = typeof record.explanation === 'string' ? record.explanation : undefined;
+  const explanation =
+    typeof record.explanation === 'string' ? record.explanation : extracted.explanation;
+  const sessionId =
+    typeof record.session_id === 'string' && record.session_id.trim().length > 0
+      ? record.session_id.trim()
+      : undefined;
 
   return {
     candidate: {
-      code,
+      code: extracted.code,
       ...(testFilePath ? { testFilePath } : {}),
       ...(explanation ? { explanation } : {}),
+      ...(sessionId ? { sessionId } : {}),
     },
   };
+}
+
+export function resolveTirionExecutable(config: TirionConfig): string {
+  const explicit = config.executablePath?.trim();
+  if (explicit) return explicit;
+  const fromEnv = process.env.TIRION_EXECUTABLE?.trim();
+  if (fromEnv) return fromEnv;
+  return DEFAULT_EXECUTABLE;
 }
 
 export const defaultTirionExecutor: TirionExecutor = async (
   args: string[],
   config: TirionConfig,
-  terminateProcess: (child: ChildProcess) => void = defaultTerminateProcess
+  terminateProcess: (child: ChildProcess) => void = defaultTerminateProcess,
+  signal?: AbortSignal
 ): Promise<TirionExecutionResult> => {
-  const executable = config.executablePath ?? DEFAULT_EXECUTABLE;
+  const executable = resolveTirionExecutable(config);
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   return new Promise<TirionExecutionResult>((resolve) => {
+    if (signal?.aborted) {
+      resolve({
+        exitCode: null,
+        timedOut: false,
+        aborted: true,
+        stdout: '',
+        stderr: '',
+      });
+      return;
+    }
+
     // Pass args as an array without shell interpolation.
     const child = spawn(executable, args, {
       cwd: config.workspaceDir,
@@ -251,14 +339,27 @@ export const defaultTirionExecutor: TirionExecutor = async (
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let aborted = false;
     let settled = false;
+
+    const onAbort = () => {
+      aborted = true;
+      try {
+        terminateProcess(child);
+      } catch {
+        // Process already exited.
+      }
+    };
 
     const finish = (result: TirionExecutionResult) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout?.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
@@ -280,17 +381,19 @@ export const defaultTirionExecutor: TirionExecutor = async (
       finish({
         exitCode: null,
         timedOut,
+        aborted,
         stdout,
         stderr,
         spawnError: err.message,
       });
     });
 
-    child.on('close', (code, signal) => {
+    child.on('close', (code, closeSignal) => {
       finish({
         exitCode: code,
         timedOut,
-        signal,
+        aborted,
+        signal: closeSignal,
         stdout,
         stderr,
       });
@@ -310,17 +413,46 @@ export async function generateTests(
 
   const startedAt = now();
   const prompt = buildTestGenerationPrompt(request);
-  const args = ['--prompt', prompt, '--format', format];
+  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const args: string[] = [];
   if (config.provider) {
-    args.push('--provider', config.provider);
+    args.push('--build-provider-profile', config.provider);
   }
   if (config.model) {
-    args.push('--model', config.model);
+    args.push('--build-base-model', config.model);
   }
+  args.push(
+    '--mode',
+    config.mode ?? 'build',
+    '--access',
+    config.access ?? 'manual',
+    '--prompt-permission-mode',
+    config.promptPermissionMode ?? 'fail-on-ask',
+    '--max-model-requests',
+    String(config.maxModelRequests ?? 1),
+    '--timeout',
+    String(timeoutSeconds),
+    '--format',
+    format,
+    '--no-memory-auto-save'
+  );
+  if (config.ephemeral ?? true) {
+    args.push('--ephemeral');
+  }
+  if (config.noSubagents) {
+    args.push('--no-subagents');
+  }
+  for (const pattern of config.denyTools ?? []) {
+    if (pattern.trim().length > 0) {
+      args.push('--deny-tool', pattern);
+    }
+  }
+  args.push('--prompt', prompt);
 
   let execResult: TirionExecutionResult;
   try {
-    execResult = await execute(args, config, terminateProcess);
+    execResult = await execute(args, config, terminateProcess, deps.signal);
   } catch (err) {
     return {
       status: 'FAILED',
@@ -331,7 +463,7 @@ export async function generateTests(
       stderr: '',
       isValid: false,
       validationErrors: ['Executor threw an unexpected error'],
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
     };
   }
 
@@ -344,10 +476,24 @@ export async function generateTests(
       exitCode: null,
       generatedTests: null,
       stdout: execResult.stdout,
-      stderr: execResult.stderr,
+      stderr: redactSecrets(execResult.stderr),
       isValid: false,
       validationErrors: ['Tirion CLI failed to spawn'],
-      errorMessage: `Spawn failure: ${execResult.spawnError}`,
+      errorMessage: redactSecrets(`Spawn failure: ${execResult.spawnError}`),
+    };
+  }
+
+  if (execResult.aborted || deps.signal?.aborted) {
+    return {
+      status: 'FAILED',
+      durationMs,
+      exitCode: execResult.exitCode,
+      generatedTests: null,
+      stdout: execResult.stdout,
+      stderr: redactSecrets(execResult.stderr),
+      isValid: false,
+      validationErrors: ['Tirion CLI cancelled by AbortSignal'],
+      errorMessage: 'Tirion CLI cancelled by AbortSignal',
     };
   }
 
@@ -369,10 +515,15 @@ export async function generateTests(
     const providerHint = /provider|api key|auth/i.test(execResult.stderr)
       ? ' (check Tirion provider configuration)'
       : '';
+    const redactedStderr = redactSecrets(execResult.stderr).trim();
+    const stderrSnippet =
+      redactedStderr.length > 0
+        ? `: ${redactedStderr.length > 400 ? `${redactedStderr.slice(-400)}` : redactedStderr}`
+        : '';
     const reason =
       execResult.exitCode === null
-        ? `Tirion CLI terminated unexpectedly${execResult.signal ? ` (signal: ${execResult.signal})` : ''}`
-        : `Tirion CLI exited with non-zero code ${execResult.exitCode}${providerHint}`;
+        ? `Tirion CLI terminated unexpectedly${execResult.signal ? ` (signal: ${execResult.signal})` : ''}${stderrSnippet}`
+        : `Tirion CLI exited with non-zero code ${execResult.exitCode}${providerHint}${stderrSnippet}`;
 
     return {
       status: 'FAILED',
@@ -380,10 +531,10 @@ export async function generateTests(
       exitCode: execResult.exitCode,
       generatedTests: null,
       stdout: execResult.stdout,
-      stderr: execResult.stderr,
+      stderr: redactSecrets(execResult.stderr),
       isValid: false,
       validationErrors: [reason],
-      errorMessage: reason,
+      errorMessage: redactSecrets(reason),
     };
   }
 

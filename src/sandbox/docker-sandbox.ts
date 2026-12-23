@@ -6,14 +6,36 @@ import type {
   SandboxInstance,
   SandboxIsolationCapabilities,
   SandboxRunner,
+  TestCounts,
   TestRunOutcome,
 } from '../agents/verifier.js';
+
+export function parseVitestTestCounts(output: string): TestCounts | undefined {
+  // Strip ANSI escape codes before matching Vitest's `Tests ...` summary line.
+  const clean = output.replace(/\u001b\[[0-9;]*m/g, '');
+  const lineMatch = clean.match(/^\s*Tests\s+(.+)$/m);
+  if (!lineMatch) return undefined;
+  const line = lineMatch[1]!;
+  if (/no tests/i.test(line)) {
+    return { total: 0, passed: 0, failed: 0, skipped: 0 };
+  }
+  const passed = Number(line.match(/(\d+)\s+passed/)?.[1] ?? 0);
+  const failed = Number(line.match(/(\d+)\s+failed/)?.[1] ?? 0);
+  const skipped = Number(line.match(/(\d+)\s+skipped/)?.[1] ?? 0);
+  const totalMatch = line.match(/\((\d+)\)\s*$/);
+  const total = totalMatch ? Number(totalMatch[1]) : passed + failed + skipped;
+  if (total === 0 && passed === 0 && failed === 0 && skipped === 0) {
+    return undefined;
+  }
+  return { total, passed, failed, skipped };
+}
 
 export interface DockerSandboxConfig {
   image?: string;
   cpuLimit?: string;
   memoryLimit?: string;
   pidsLimit?: number;
+  nodeModulesVolume?: string;
   approvedEnv?: Record<string, string>;
   testCommand?: string[];
   regressionCommand?: string[];
@@ -24,23 +46,31 @@ export interface DockerExecResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  aborted?: boolean;
   spawnError?: string;
 }
 
 export type DockerCommandRunner = (
   args: string[],
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ) => Promise<DockerExecResult>;
 
 export interface DockerSandboxDeps {
   runDocker?: DockerCommandRunner;
+  signal?: AbortSignal;
   now?: () => number;
 }
 
 const DEFAULT_IMAGE = 'node:22-alpine';
 
-export const defaultDockerRunner: DockerCommandRunner = (args, timeoutMs) => {
+export const defaultDockerRunner: DockerCommandRunner = (args, timeoutMs, signal) => {
   return new Promise<DockerExecResult>((resolve) => {
+    if (signal?.aborted) {
+      resolve({ exitCode: null, stdout: '', stderr: '', timedOut: false, aborted: true });
+      return;
+    }
+
     const child = spawn('docker', args, {
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -49,14 +79,27 @@ export const defaultDockerRunner: DockerCommandRunner = (args, timeoutMs) => {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let aborted = false;
     let settled = false;
+
+    const onAbort = () => {
+      aborted = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Process already exited.
+      }
+    };
 
     const finish = (res: DockerExecResult) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve(res);
     };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout?.on('data', (c: Buffer) => {
       stdout += c.toString();
@@ -69,16 +112,20 @@ export const defaultDockerRunner: DockerCommandRunner = (args, timeoutMs) => {
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            child.kill('SIGTERM');
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // Process already exited.
+            }
           }, timeoutMs)
         : undefined;
 
     child.on('error', (err) => {
-      finish({ exitCode: null, stdout, stderr, timedOut, spawnError: err.message });
+      finish({ exitCode: null, stdout, stderr, timedOut, aborted, spawnError: err.message });
     });
 
     child.on('close', (code) => {
-      finish({ exitCode: code, stdout, stderr, timedOut });
+      finish({ exitCode: code, stdout, stderr, timedOut, aborted });
     });
   });
 };
@@ -86,11 +133,13 @@ export const defaultDockerRunner: DockerCommandRunner = (args, timeoutMs) => {
 export class DockerSandboxRunner implements SandboxRunner {
   private readonly config: DockerSandboxConfig;
   private readonly runDocker: DockerCommandRunner;
+  private readonly signal?: AbortSignal;
   private readonly now: () => number;
 
   constructor(config: DockerSandboxConfig = {}, deps: DockerSandboxDeps = {}) {
     this.config = config;
     this.runDocker = deps.runDocker ?? defaultDockerRunner;
+    this.signal = deps.signal;
     this.now = deps.now ?? Date.now;
   }
 
@@ -168,6 +217,10 @@ export class DockerSandboxRunner implements SandboxRunner {
       '/workspace',
     ];
 
+    if (this.config.nodeModulesVolume) {
+      args.splice(args.indexOf('-w'), 0, '-v', `${this.config.nodeModulesVolume}:/workspace/node_modules:ro`);
+    }
+
     for (const [k, v] of Object.entries(this.config.approvedEnv ?? {})) {
       args.push('-e', `${k}=${v}`);
     }
@@ -185,19 +238,23 @@ export class DockerSandboxRunner implements SandboxRunner {
     const containerName = `${sandbox.sandboxId}-${startedAt}`;
     const args = this.buildContainerArgs(sandbox, containerName, command);
 
-    const res = await this.runDocker(args, timeoutMs);
-    if (res.timedOut) {
+    const res = await this.runDocker(args, timeoutMs, this.signal);
+    if (res.timedOut || res.aborted || this.signal?.aborted) {
       await this.runDocker(['rm', '-f', containerName], 5_000).catch(() => undefined);
     }
 
     const durationMs = this.now() - startedAt;
     const summary = (res.stdout || res.stderr || '').trim() || `exitCode=${res.exitCode}`;
+    const testCounts = parseVitestTestCounts(`${res.stdout}\n${res.stderr}`);
 
     return {
       passed: !res.spawnError && !res.timedOut && res.exitCode === 0,
       exitCode: res.exitCode,
       timedOut: res.timedOut,
       summary,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      ...(testCounts ? { testCounts } : {}),
       ...(res.spawnError ? { errorMessage: res.spawnError } : {}),
       durationMs,
     };
