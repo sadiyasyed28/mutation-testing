@@ -11,3 +11,5 @@ stryker.patrol.config.json
 .env
 .env.*
 *.log
+
+coverage/
