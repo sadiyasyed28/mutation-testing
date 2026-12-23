@@ -2,7 +2,7 @@ import { access, mkdir, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GitRepositoryInspector, type GitCommandRunner } from '../src/api/git-inspector.js';
+import { defaultGitRunner, GitRepositoryInspector, type GitCommandRunner } from '../src/api/git-inspector.js';
 import { createPatrolServer } from '../src/api/server.js';
 import { RepositoryAdapterError } from '../src/api/repo-adapter.js';
 import type { PatrolReport } from '../src/orchestrator/patrol.js';
@@ -177,5 +177,11 @@ describe('GitRepositoryInspector', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('executes defaultGitRunner for --version and returns exit code', async () => {
+    const res = await defaultGitRunner(['--version'], 10_000);
+    expect(res.exitCode).toBe(0);
+    expect(res.timedOut).toBe(false);
   });
 });

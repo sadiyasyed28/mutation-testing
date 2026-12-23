@@ -1,6 +1,7 @@
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPatrolServer } from '../src/api/server.js';
+import { PatrolRunStore } from '../src/api/store.js';
 import type { PatrolReport } from '../src/orchestrator/patrol.js';
 
 const servers: Array<ReturnType<typeof createPatrolServer>['server']> = [];
@@ -358,5 +359,109 @@ describe('Patrol HTTP API', () => {
     expect(r1.status).toBe(202);
     expect(r2.status).toBe(202);
     expect(r3.status).toBe(429);
+  });
+
+  it('15. handles resume API: 404 unknown, 409 invalid state, 202 success, 409 duplicate, 429 concurrency', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store = new PatrolRunStore(':memory:');
+    store.createRun({
+      runId: 'interrupted-1',
+      moduleId: 'pricing',
+      status: 'INTERRUPTED',
+      stage: 'interrupted',
+      createdAt: '2026-12-23T00:00:00.000Z',
+      updatedAt: '2026-12-23T00:00:05.000Z',
+      request: validBody,
+    });
+    store.createRun({
+      runId: 'interrupted-2',
+      moduleId: 'pricing',
+      status: 'INTERRUPTED',
+      stage: 'interrupted',
+      createdAt: '2026-12-23T00:00:00.000Z',
+      updatedAt: '2026-12-23T00:00:05.000Z',
+      request: validBody,
+    });
+    store.createRun({
+      runId: 'completed-1',
+      moduleId: 'pricing',
+      status: 'COMPLETED',
+      stage: 'completed',
+      createdAt: '2026-12-23T00:00:00.000Z',
+      updatedAt: '2026-12-23T00:00:10.000Z',
+      request: validBody,
+    });
+    store.createRun({
+      runId: 'no-req-1',
+      moduleId: 'pricing',
+      status: 'INTERRUPTED',
+      stage: 'interrupted',
+      createdAt: '2026-12-23T00:00:00.000Z',
+      updatedAt: '2026-12-23T00:00:05.000Z',
+    });
+
+    const base = await startServer({
+      store,
+      maxConcurrentRuns: 1,
+      runPatrol: vi.fn().mockImplementation(async (req) => {
+        await gate;
+        return makeFakeReport(req.runId);
+      }),
+    });
+
+    const r404 = await fetch(`${base}/api/patrol/runs/does-not-exist/resume`, { method: 'POST' });
+    expect(r404.status).toBe(404);
+
+    const r409Completed = await fetch(`${base}/api/patrol/runs/completed-1/resume`, { method: 'POST' });
+    expect(r409Completed.status).toBe(409);
+
+    const r409NoReq = await fetch(`${base}/api/patrol/runs/no-req-1/resume`, { method: 'POST' });
+    expect(r409NoReq.status).toBe(409);
+
+    const r202 = await fetch(`${base}/api/patrol/runs/interrupted-1/resume`, { method: 'POST' });
+    expect(r202.status).toBe(202);
+    expect(await r202.json()).toEqual({
+      runId: 'interrupted-1',
+      status: 'RUNNING',
+      stage: 'running',
+      resumed: true,
+    });
+
+    const r409Dup = await fetch(`${base}/api/patrol/runs/interrupted-1/resume`, { method: 'POST' });
+    expect(r409Dup.status).toBe(409);
+
+    const r429 = await fetch(`${base}/api/patrol/runs/interrupted-2/resume`, { method: 'POST' });
+    expect(r429.status).toBe(429);
+
+    release();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(store.getRun('interrupted-1')?.status).toBe('COMPLETED');
+  });
+
+  it('16. persists FAILED status when resumed patrol execution throws', async () => {
+    const store = new PatrolRunStore(':memory:');
+    store.createRun({
+      runId: 'interrupted-fail',
+      moduleId: 'pricing',
+      status: 'INTERRUPTED',
+      stage: 'interrupted',
+      createdAt: '2026-12-23T00:00:00.000Z',
+      updatedAt: '2026-12-23T00:00:05.000Z',
+      request: validBody,
+    });
+
+    const base = await startServer({
+      store,
+      runPatrol: vi.fn().mockRejectedValue(new Error('resumed boom')),
+    });
+
+    const r = await fetch(`${base}/api/patrol/runs/interrupted-fail/resume`, { method: 'POST' });
+    expect(r.status).toBe(202);
+    await new Promise((res) => setTimeout(res, 40));
+    expect(store.getRun('interrupted-fail')?.status).toBe('FAILED');
+    expect(store.getRun('interrupted-fail')?.errorMessage).toContain('resumed boom');
   });
 });
