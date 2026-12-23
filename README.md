@@ -74,7 +74,7 @@ A verified end-to-end patrol completed with the following results:
 
 The rejected candidate failed baseline verification. Night Patrol did not mark it as a success.
 
-**Run ID:** `d84028e7-5c53-4fd5-9104-ddbdf0307d3e`
+**Run ID:** `d84028e7-5c53-4fd5-9104-d4dbdf0307d3e`
 
 ## Recovery is part of the product
 
