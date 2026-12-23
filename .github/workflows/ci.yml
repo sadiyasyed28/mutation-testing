@@ -18,7 +18,7 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npm run build
-      - run: npx vitest run --exclude test/tirion.adapter.integration.test.ts --exclude test/docker-sandbox.integration.test.ts --exclude test/patrol.e2e.integration.test.ts
+      - run: npx vitest run --exclude "frontend/**" --exclude test/tirion.adapter.integration.test.ts --exclude test/docker-sandbox.integration.test.ts --exclude test/patrol.e2e.integration.test.ts
 
   frontend:
     name: Frontend Build & Tests
