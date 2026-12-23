@@ -210,6 +210,51 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
     }
   };
 
+  const launchPatrolExecution = (
+    runId: string,
+    request: Omit<PatrolRequest, 'runId'>,
+    isManagedWorkspace = false
+  ): void => {
+    const controller = new AbortController();
+    activeControllers.set(runId, controller);
+    startHeartbeat(runId);
+    const fullRequest: PatrolRequest = { ...request, runId };
+    Promise.resolve()
+      .then(() => runPatrol(fullRequest, { ...deps.patrolDeps, signal: controller.signal }))
+      .then((report) => {
+        if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
+          return;
+        }
+        store.updateRun(runId, {
+          status: report.status,
+          stage: report.status === 'FAILED' ? 'failed' : 'completed',
+          report,
+          ...(report.checkpoint ? { checkpointJson: JSON.stringify(report.checkpoint) } : {}),
+          lastHeartbeatAt: now(),
+          updatedAt: now(),
+        });
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
+          return;
+        }
+        store.updateRun(runId, {
+          status: 'FAILED',
+          stage: 'failed',
+          errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
+          updatedAt: now(),
+        });
+      })
+      .finally(() => {
+        stopHeartbeat(runId);
+        activeControllers.delete(runId);
+        activeReservations = Math.max(0, activeReservations - 1);
+        if (isManagedWorkspace) {
+          void cleanupManagedWorkspace(request.modulePath).catch(() => undefined);
+        }
+      });
+  };
+
   const isRateLimited = (clientKey: string): boolean => {
     const ts = Date.now();
     const prev = (rateBuckets.get(clientKey) ?? []).filter((t) => ts - t < rateLimitWindowMs);
@@ -349,46 +394,7 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
 
         reservationTransferred = true;
         // Start asynchronously; do not block the HTTP response.
-        const controller = new AbortController();
-        activeControllers.set(runId, controller);
-        startHeartbeat(runId);
-        const fullRequest: PatrolRequest = { ...preparedRequest, runId };
-        Promise.resolve()
-          .then(() =>
-            runPatrol(fullRequest, { ...deps.patrolDeps, signal: controller.signal })
-          )
-          .then((report) => {
-            if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
-              return;
-            }
-            store.updateRun(runId, {
-              status: report.status,
-              stage: report.status === 'FAILED' ? 'failed' : 'completed',
-              report,
-              ...(report.checkpoint ? { checkpointJson: JSON.stringify(report.checkpoint) } : {}),
-              lastHeartbeatAt: now(),
-              updatedAt: now(),
-            });
-          })
-          .catch((err) => {
-            if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
-              return;
-            }
-            store.updateRun(runId, {
-              status: 'FAILED',
-              stage: 'failed',
-              errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
-              updatedAt: now(),
-            });
-          })
-          .finally(() => {
-            stopHeartbeat(runId);
-            activeControllers.delete(runId);
-            activeReservations = Math.max(0, activeReservations - 1);
-            if (isManagedWorkspace) {
-              void cleanupManagedWorkspace(preparedRequest.modulePath).catch(() => undefined);
-            }
-          });
+        launchPatrolExecution(runId, preparedRequest, isManagedWorkspace);
 
         sendJson(res, 202, {
           runId,
@@ -476,9 +482,6 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
       }
 
       activeReservations += 1;
-      const controller = new AbortController();
-      activeControllers.set(runId, controller);
-      startHeartbeat(runId);
       const ts = now();
       store.updateRun(runId, {
         status: 'RUNNING',
@@ -487,38 +490,7 @@ export function createPatrolServer(deps: PatrolApiDeps = {}) {
         updatedAt: ts,
       });
 
-      const fullRequest: PatrolRequest = { ...entry.request, runId };
-      Promise.resolve()
-        .then(() => runPatrol(fullRequest, { ...deps.patrolDeps, signal: controller.signal }))
-        .then((report) => {
-          if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
-            return;
-          }
-          store.updateRun(runId, {
-            status: report.status,
-            stage: report.status === 'FAILED' ? 'failed' : 'completed',
-            report,
-            ...(report.checkpoint ? { checkpointJson: JSON.stringify(report.checkpoint) } : {}),
-            lastHeartbeatAt: now(),
-            updatedAt: now(),
-          });
-        })
-        .catch((err) => {
-          if (controller.signal.aborted || store.getRun(runId)?.status === 'CANCELLED') {
-            return;
-          }
-          store.updateRun(runId, {
-            status: 'FAILED',
-            stage: 'failed',
-            errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
-            updatedAt: now(),
-          });
-        })
-        .finally(() => {
-          stopHeartbeat(runId);
-          activeControllers.delete(runId);
-          activeReservations = Math.max(0, activeReservations - 1);
-        });
+      launchPatrolExecution(runId, entry.request, false);
 
       sendJson(res, 202, {
         runId,
