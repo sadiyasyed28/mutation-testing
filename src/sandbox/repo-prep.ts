@@ -183,7 +183,7 @@ export async function prepareNodeRepository(
   const containerName = `night-patrol-prep-${runId}`;
   const volumeName = `night-patrol-nm-${runId}`;
   const image = config.image ?? DEFAULT_IMAGE;
-  const timeoutMs = config.installTimeoutMs ?? 120_000;
+  const timeoutMs = config.installTimeoutMs ?? 240_000;
 
   // Run npm ci --ignore-scripts with a Docker-managed named volume for node_modules
   // to avoid Windows NTFS bind-mount I/O overhead on thousands of small files.
