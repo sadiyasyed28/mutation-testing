@@ -113,7 +113,7 @@ describe('Verifier Agent', () => {
     });
     const res = await verifyCandidateTest(makeInput(), { sandboxRunner: runner });
     expect(res.status).toBe('REJECTED');
-    expect(res.failureClassification).toBe('REJECTED_MUTANT_UNDETECTED');
+    expect(res.failureClassification).toBe('MUTANT_NOT_KILLED');
   });
 
   it('4. detects mutant when baseline passes and mutant fails with assertion error', async () => {

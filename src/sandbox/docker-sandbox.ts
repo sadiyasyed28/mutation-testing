@@ -6,8 +6,29 @@ import type {
   SandboxInstance,
   SandboxIsolationCapabilities,
   SandboxRunner,
+  TestCounts,
   TestRunOutcome,
 } from '../agents/verifier.js';
+
+export function parseVitestTestCounts(output: string): TestCounts | undefined {
+  // Strip ANSI escape codes before matching Vitest's `Tests ...` summary line.
+  const clean = output.replace(/\u001b\[[0-9;]*m/g, '');
+  const lineMatch = clean.match(/^\s*Tests\s+(.+)$/m);
+  if (!lineMatch) return undefined;
+  const line = lineMatch[1]!;
+  if (/no tests/i.test(line)) {
+    return { total: 0, passed: 0, failed: 0, skipped: 0 };
+  }
+  const passed = Number(line.match(/(\d+)\s+passed/)?.[1] ?? 0);
+  const failed = Number(line.match(/(\d+)\s+failed/)?.[1] ?? 0);
+  const skipped = Number(line.match(/(\d+)\s+skipped/)?.[1] ?? 0);
+  const totalMatch = line.match(/\((\d+)\)\s*$/);
+  const total = totalMatch ? Number(totalMatch[1]) : passed + failed + skipped;
+  if (total === 0 && passed === 0 && failed === 0 && skipped === 0) {
+    return undefined;
+  }
+  return { total, passed, failed, skipped };
+}
 
 export interface DockerSandboxConfig {
   image?: string;
@@ -224,12 +245,16 @@ export class DockerSandboxRunner implements SandboxRunner {
 
     const durationMs = this.now() - startedAt;
     const summary = (res.stdout || res.stderr || '').trim() || `exitCode=${res.exitCode}`;
+    const testCounts = parseVitestTestCounts(`${res.stdout}\n${res.stderr}`);
 
     return {
       passed: !res.spawnError && !res.timedOut && res.exitCode === 0,
       exitCode: res.exitCode,
       timedOut: res.timedOut,
       summary,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      ...(testCounts ? { testCounts } : {}),
       ...(res.spawnError ? { errorMessage: res.spawnError } : {}),
       durationMs,
     };

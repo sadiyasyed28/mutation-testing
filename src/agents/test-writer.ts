@@ -62,6 +62,7 @@ export interface CandidateTest {
   testFilePath?: string;
   code: string;
   explanation?: string;
+  sessionId?: string;
   rawStdout: string;
   isUntrustedCandidate: true;
 }
@@ -365,6 +366,7 @@ export async function generateCandidateTests(
           testFilePath: lastResult.generatedTests.testFilePath,
           code: lastResult.generatedTests.code,
           explanation: lastResult.generatedTests.explanation,
+          ...(lastResult.generatedTests.sessionId ? { sessionId: lastResult.generatedTests.sessionId } : {}),
           rawStdout: lastResult.stdout,
           isUntrustedCandidate: true,
         });

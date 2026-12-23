@@ -20,6 +20,8 @@ export interface TirionConfig {
   access?: string;
   promptPermissionMode?: string;
   ephemeral?: boolean;
+  noSubagents?: boolean;
+  denyTools?: string[];
 }
 
 /**
@@ -41,6 +43,7 @@ export interface GeneratedTestCandidate {
   testFilePath?: string;
   code: string;
   explanation?: string;
+  sessionId?: string;
 }
 
 export interface TirionExecutionResult {
@@ -99,6 +102,8 @@ export function buildTestGenerationPrompt(request: TestGenerationRequest): strin
     '- Write meaningful assertions that kill the surviving mutant.',
     '- Avoid trivial assertions that only execute the mutated line.',
     '- Avoid unnecessary coupling to internal implementation details.',
+    `- Save/target the candidate test at \`test/night-patrol-${request.mutantId}.test.ts\` and compute relative imports from that exact location (e.g. from \`test/\` to \`${request.mutatedFile}\` is \`../${request.mutatedFile.replace(/\.tsx?$/, '')}\`).`,
+    '- Use pure ASCII characters inside all code and string literals (always ASCII hyphen-minus "-" U+002D; never Unicode hyphens such as U+2011).',
     '- Return complete test code, intended test file path, and a brief explanation of the protected behavior.',
   ];
 
@@ -280,12 +285,17 @@ export function parseTirionResult(
   const testFilePath = typeof record.testFilePath === 'string' ? record.testFilePath : undefined;
   const explanation =
     typeof record.explanation === 'string' ? record.explanation : extracted.explanation;
+  const sessionId =
+    typeof record.session_id === 'string' && record.session_id.trim().length > 0
+      ? record.session_id.trim()
+      : undefined;
 
   return {
     candidate: {
       code: extracted.code,
       ...(testFilePath ? { testFilePath } : {}),
       ...(explanation ? { explanation } : {}),
+      ...(sessionId ? { sessionId } : {}),
     },
   };
 }
@@ -429,6 +439,14 @@ export async function generateTests(
   );
   if (config.ephemeral ?? true) {
     args.push('--ephemeral');
+  }
+  if (config.noSubagents) {
+    args.push('--no-subagents');
+  }
+  for (const pattern of config.denyTools ?? []) {
+    if (pattern.trim().length > 0) {
+      args.push('--deny-tool', pattern);
+    }
   }
   args.push('--prompt', prompt);
 

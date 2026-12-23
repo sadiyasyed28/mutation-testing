@@ -142,10 +142,65 @@ export async function buildPatrolRequestFromSubmission(
       tirion: {
         workspaceDir: inspected.workspaceDir,
         approvedTestRoot: 'test',
+        ...resolveTirionEnvConfig(),
       },
     },
     sandboxConfig: {
       approvedTestRoot: 'test',
     },
   };
+}
+
+export interface TirionEnvConfig {
+  provider?: string;
+  model?: string;
+  noSubagents?: boolean;
+  denyTools?: string[];
+}
+
+export function resolveTirionEnvConfig(env: NodeJS.ProcessEnv = process.env): TirionEnvConfig {
+  const result: TirionEnvConfig = {};
+
+  if (env.TIRION_PROVIDER !== undefined) {
+    const provider = env.TIRION_PROVIDER.trim();
+    if (!provider) {
+      throw new RepositoryAdapterError('TIRION_PROVIDER must not be empty when set');
+    }
+    result.provider = provider;
+  }
+
+  if (env.TIRION_MODEL !== undefined) {
+    const model = env.TIRION_MODEL.trim();
+    if (!model) {
+      throw new RepositoryAdapterError('TIRION_MODEL must not be empty when set');
+    }
+    result.model = model;
+  }
+
+  if (env.TIRION_NO_SUBAGENTS !== undefined) {
+    const raw = env.TIRION_NO_SUBAGENTS.trim().toLowerCase();
+    if (raw === 'true') {
+      result.noSubagents = true;
+    } else if (raw === 'false') {
+      result.noSubagents = false;
+    } else {
+      throw new RepositoryAdapterError(
+        `Invalid TIRION_NO_SUBAGENTS value "${env.TIRION_NO_SUBAGENTS}"; expected "true" or "false"`
+      );
+    }
+  }
+
+  if (env.TIRION_DENY_TOOLS !== undefined) {
+    const patterns = env.TIRION_DENY_TOOLS.split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (patterns.length === 0) {
+      throw new RepositoryAdapterError(
+        'TIRION_DENY_TOOLS must contain at least one non-empty tool pattern when set'
+      );
+    }
+    result.denyTools = patterns;
+  }
+
+  return result;
 }

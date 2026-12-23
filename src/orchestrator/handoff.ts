@@ -17,6 +17,19 @@ import {
 
 export type HandoffStatus = 'ACCEPTED' | 'REJECTED' | 'UNVERIFIABLE' | 'BLOCKED' | 'FAILED';
 
+export interface CandidateEvidence {
+  candidateId: string;
+  sessionId?: string;
+  code: string;
+  testFilePath: string;
+  provider?: string;
+  model?: string;
+  generatedAt: string;
+  isValid: boolean;
+  validationErrors: string[];
+  rawOutput?: string;
+}
+
 export interface HandoffMutantResult {
   mutantId: string;
   candidateId: string | null;
@@ -27,6 +40,7 @@ export interface HandoffMutantResult {
   regressionPassed: boolean | null;
   durationMs: number;
   failureReason?: string;
+  candidateEvidence?: CandidateEvidence;
   evidence?: VerificationEvidence;
 }
 
@@ -208,6 +222,16 @@ export async function runMutationToVerificationHandoff(
         regressionPassed: null,
         durationMs: statusEntry?.durationMs ?? 0,
         failureReason: statusEntry?.errorMessage ?? 'Test Writer did not produce a valid candidate',
+        candidateEvidence: {
+          candidateId: `cand-${mutantId}-failed`,
+          code: '',
+          testFilePath: '',
+          ...(input.testWriterConfig.tirion?.provider ? { provider: input.testWriterConfig.tirion.provider } : {}),
+          ...(input.testWriterConfig.tirion?.model ? { model: input.testWriterConfig.tirion.model } : {}),
+          generatedAt: new Date(now()).toISOString(),
+          isValid: false,
+          validationErrors: statusEntry?.errorMessage ? [statusEntry.errorMessage] : ['No valid candidate generated'],
+        },
       });
       continue;
     }
@@ -242,6 +266,17 @@ export async function runMutationToVerificationHandoff(
     );
 
     const status = mapVerificationStatus(evidence);
+    const candidateEvidence: CandidateEvidence = {
+      candidateId,
+      ...(candidate.sessionId ? { sessionId: candidate.sessionId } : {}),
+      code: candidate.code,
+      testFilePath: targetTestFile,
+      ...(input.testWriterConfig.tirion?.provider ? { provider: input.testWriterConfig.tirion.provider } : {}),
+      ...(input.testWriterConfig.tirion?.model ? { model: input.testWriterConfig.tirion.model } : {}),
+      generatedAt: new Date(now()).toISOString(),
+      isValid: true,
+      validationErrors: [],
+    };
     results.push({
       mutantId,
       candidateId,
@@ -252,6 +287,7 @@ export async function runMutationToVerificationHandoff(
       regressionPassed: evidence.regressionResult ? evidence.regressionResult.passed : null,
       durationMs: evidence.durationMs,
       ...(evidence.errorMessage ? { failureReason: evidence.errorMessage } : {}),
+      candidateEvidence,
       evidence,
     });
   }
