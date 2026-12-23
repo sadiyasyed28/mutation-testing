@@ -30,8 +30,12 @@ const DEFAULT_REPORT_REL = path.join('reports', 'mutation', 'mutation-report.jso
 
 export function toContainerConfigPath(workspaceDir: string, configFile?: string): string | null {
   if (!configFile) return null;
-  const rel = path.relative(workspaceDir, configFile).replace(/\\/g, '/');
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  const isWin = /^[a-zA-Z]:[\\/]/.test(workspaceDir) || /^[a-zA-Z]:[\\/]/.test(configFile);
+  const rel = (isWin ? path.win32.relative(workspaceDir, configFile) : path.relative(workspaceDir, configFile)).replace(
+    /\\/g,
+    '/'
+  );
+  if (rel.startsWith('..') || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel)) {
     throw new Error(`Stryker config file must live inside workspaceDir: ${configFile}`);
   }
   return `/workspace/${rel}`;
